@@ -4,7 +4,7 @@ Thanks for your interest in improving `all-in-1-swarm`!
 
 ## Guidelines
 
-1. **Zero-dependency core**: Keep `plugins/codex-bridge/scripts/codex-mcp-server.mjs` and `plugins/coding-bridge/scripts/coding-mcp-server.mjs` strictly dependency-free (Node.js >= 20 built-ins only) so `./install.sh` requires no `npm install`.
+1. **Zero-npm-dependency core**: Keep `plugins/codex-bridge/scripts/codex-mcp-server.mjs` and `plugins/coding-bridge/scripts/coding-mcp-server.mjs` strictly free of third-party npm packages (Node.js >= 20 built-ins only) so `./install.sh` requires no `npm install`.
 2. **Never commit secrets or machine-specific paths**:
    - Do not hardcode user home directories or platform-specific binary paths in repository files; `./install.sh` handles machine-specific path pinning at install time.
    - Keep `.env` files out of Git (only edit `coding-bridge.env.example` with placeholders).

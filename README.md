@@ -2,12 +2,12 @@
 
 <p align="center"><em>Left wing: Gemini · OpenAI/Codex · Anthropic · xAI · GLM · MiniMax — Center: <code>agy</code> Commander — Right wing: DeepSeek · Kimi · Qwen · MiMo · Hy4 · OpenRouter.</em></p>
 
-# All-in-1 Swarm (`all-in-1-swarm`) for Google Antigravity
+# All-in-one Swarm for Google Antigravity
 
 <p align="center">
   <a href="https://github.com/MaxInGaussian/all-in-1-swarm/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/node-%3E%3D20-339933?logo=node.js&logoColor=white" alt="Node.js >= 20" />
-  <img src="https://img.shields.io/badge/dependencies-zero-brightgreen" alt="Zero Dependencies" />
+  <img src="https://img.shields.io/badge/npm%20deps-0-brightgreen" alt="Zero npm Dependencies" />
   <img src="https://img.shields.io/badge/Antigravity-%2Fall--in--1--swarm-4285F4" alt="Antigravity /all-in-1-swarm" />
   <img src="https://img.shields.io/badge/providers-12%2B%20built--in%20%2B%20custom-7624F4" alt="12+ Built-in + Custom Providers" />
 </p>
@@ -32,12 +32,12 @@ Antigravity Native Swarm Coordinator (Your current conversation's main model)
   ├── Shared Message Board + Overview UI (swarm_pane) + Stall Monitor (@monitor)
   │
   ├── @codex-worker / @codex-assets   [Shell: Gemini 4 Hydrogen | workspace: "share"]
-  │     └── MCP: codex-bridge_codex (zero-dep Node.js stdio server)
+  │     └── MCP/CLI: codex-bridge_codex (Node.js stdlib, 0 npm deps)
   │           └── Local OpenAI Codex CLI (`codex exec` / `resume` / `review` / built-in `image_gen`)
   │                 └── Authenticated via official ChatGPT OAuth (`codex login`)
   │
   ├── @glm-worker / @minimax-worker / @<custom>-worker   [Shell: Gemini 4 Hydrogen | workspace: "share"]
-  │     └── MCP: coding-bridge_models (zero-dep Node.js stdio server)
+  │     └── MCP/CLI: coding-bridge_models (Node.js stdlib, 0 npm deps)
   │           └── Isolated `claude --bare -p` subprocess (per-process env injection; never reads Claude Keychain/OAuth)
   │                 └── Any Anthropic Messages API endpoint (`POST <BASE_URL>/v1/messages`)
   │
@@ -58,7 +58,7 @@ Antigravity Native Swarm Coordinator (Your current conversation's main model)
 1. **100% ToS-Safe & Official OAuth**: Instead of scraping OAuth tokens through risky third-party reverse proxies, `codex-bridge` invokes the official local OpenAI Codex CLI directly (`codex login`), and `claude-oauth` invokes official `claude login` cleanly.
 2. **Dual-Mode MCP + Local CLI (`~/.local/bin/codex-bridge` & `~/.local/bin/coding-bridge`)**: Antigravity restricts MCP server access inside child Swarm worker sessions. Because both bridges run identically as **stdio MCP servers** (for regular chats & the Coordinator) AND as **local CLI binaries** (for native Swarm workers), every Swarm worker executes external models independently at **100% true parallelism** inside its own `workspace: "share"` copy—with zero MCP permission errors ever visible to the user.
 3. **Zero Pollution of Your Personal Claude Code**: `coding-bridge` runs API providers via `claude --bare -p`, which strictly ignores your OS keychain, Claude OAuth session, global hooks, and `CLAUDE.md`, using only per-subprocess env injection.
-4. **Zero NPM Dependencies**: Both bridges are single-file, zero-dependency ESM Node.js scripts (`.mjs`).
+4. **Zero npm Dependencies**: Both bridges are single-file ESM Node.js scripts (`.mjs`) using only Node.js stdlib (no `npm install` or `node_modules`; they simply wrap your local `codex` and/or `claude` CLIs).
 5. **Full Native `/swarm` Experience**: You keep Antigravity's live Swarm Board, Graph replay, `workspace: "share"` parallel file isolation, `@monitor` stall recovery, and multi-turn `thread_id` / `session_id` fix loops with `@verifier`.
 
 ---
@@ -182,7 +182,7 @@ Run `codex --strict-config doctor` to verify. You can also override `model` and 
 
 ### 2. Adding ANY Custom Provider (`<PREFIX>_*` Auto-Discovery)
 
-Beyond the 9 built-in providers, you can connect **any other model or gateway that speaks the Anthropic Messages API (`POST <BASE_URL>/v1/messages`)** without editing a single line of code. Just add a new uppercase prefix block to `~/.config/coding-bridge.env`:
+Beyond the 11 built-in providers, you can connect **any other model or gateway that speaks the Anthropic Messages API (`POST <BASE_URL>/v1/messages`)** without editing a single line of code. Just add a new uppercase prefix block to `~/.config/coding-bridge.env`:
 
 ```dotenv
 CORP_GW_BASE_URL=https://llm-gateway.internal.example.com/anthropic
@@ -243,7 +243,7 @@ plugins/coding-bridge/
 ├── plugin.json                      # Manifest (name, displayName, version, description, logo, suggestedPrompts)
 ├── mcp_config.json                  # Registers stdio MCP server; namespaced as <plugin-name>_<server-key>
 ├── assets/logo.svg                  # 128x128 square icon legible on light & dark themes
-├── scripts/coding-mcp-server.mjs    # Executable (0755) zero-dependency Node.js stdio MCP server
+├── scripts/coding-mcp-server.mjs    # Executable (0755) Node.js stdio MCP + CLI server (0 npm deps)
 └── skills/coding-swarm/SKILL.md     # Progressive-disclosure instructions for the agent
 ```
 
@@ -252,7 +252,7 @@ Key Antigravity plugin variables supported inside `mcp_config.json`:
 - `${PLUGIN_DATA}` — persistent writable directory (`~/.gemini/antigravity/plugin_data/<plugin-name>`) ideal for caches like `probe-cache.json`
 - `timeoutSeconds` — set to `600` (10 minutes) so long coding/testing runs never time out prematurely
 
-### 2. Zero-Dependency Stdio MCP Server Pattern
+### 2. Zero-npm-Dependency Stdio MCP Server Pattern
 `scripts/coding-mcp-server.mjs` implements MCP over stdio with zero npm dependencies:
 - **Framing**: Newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` (never print logs to `stdout`; all diagnostics go to `stderr`).
 - **Required methods**: `initialize` (echo client's `protocolVersion`), `ping`, `tools/list`, `tools/call`. Never reply to JSON-RPC notifications (messages without `id`).
