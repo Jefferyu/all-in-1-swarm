@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "models": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/coding-mcp-server.mjs"],
+      "timeoutSeconds": 600
+    }
+  }
+}

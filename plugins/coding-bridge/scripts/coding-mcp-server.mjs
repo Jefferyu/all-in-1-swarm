@@ -1,0 +1,1755 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency MCP stdio server bridging Antigravity (and /swarm workers) to:
+ *   - Anthropic native OAuth (`claude login` -> `claude-oauth`)
+ *   - Anthropic API (`anthropic`)
+ *   - Artificial Analysis Top non-Big-3 providers with native Anthropic endpoints:
+ *       xAI (`xai`), Z.ai/Zhipu (`glm`), MiniMax (`minimax`),
+ *       DeepSeek (`deepseek`), Moonshot AI (`kimi`), Alibaba Cloud (`qwen`)
+ *   - OpenRouter (`openrouter`, Bearer auth mode)
+ *   - Any custom `<PREFIX>_*` Anthropic-compatible provider auto-discovered from
+ *     ~/.config/coding-bridge.env (`_BASE_URL`, `_API_KEY`, `_MODEL`, `_MODEL_EFFORT`,
+ *     optional `_AUTH_MODE=api_key|bearer`, `_ROLE`).
+ */
+
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
+import { createInterface } from "node:readline";
+
+const SERVER_INFO = {
+  name: "coding-bridge",
+  version: "1.3.1",
+};
+
+const DEFAULT_TIMEOUT_SEC = 540;
+const MAX_TIMEOUT_SEC = 590;
+const MAX_MESSAGE_CHARS = 32000;
+const VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const DEFAULT_ENV_FILE = join(homedir(), ".config", "coding-bridge.env");
+const LEGACY_ENV_FILE = join(homedir(), ".config", "cn-coding-bridge.env");
+const DEFAULT_CACHE_FILE = join(
+  process.env.PLUGIN_DATA ||
+    join(homedir(), ".gemini", "antigravity", "plugin_data", "coding-bridge"),
+  "probe-cache.json"
+);
+
+const PROVIDER_ALIASES = {
+  claude: "claude-oauth",
+  "anthropic-oauth": "claude-oauth",
+  "claude-api": "anthropic",
+  grok: "xai",
+  zai: "glm",
+  zhipu: "glm",
+  moonshot: "kimi",
+  alibaba: "qwen",
+  dashscope: "qwen",
+  xiaomi: "mimo",
+  hunyuan: "hy4",
+  tencent: "hy4",
+  or: "openrouter",
+};
+
+const BUILTIN_PROVIDERS = {
+  "claude-oauth": {
+    prefix: "CLAUDE_OAUTH",
+    label: "Anthropic Claude (Native OAuth via `claude login`)",
+    authMode: "oauth",
+    defaultBaseUrl: "https://api.anthropic.com",
+    defaultModel: "", // Empty = let user's Claude Code default apply (or set CLAUDE_OAUTH_MODEL=opus|sonnet)
+    defaultEffort: "",
+    defaultRole:
+      "Frontier software engineering, architecture, subtle refactors, and high-trust code review via Claude subscription",
+    enabledEnvKeys: ["CLAUDE_OAUTH_ENABLED"],
+    baseUrlEnvKeys: [],
+    apiKeyEnvKeys: [],
+    modelEnvKeys: ["CLAUDE_OAUTH_MODEL"],
+    effortEnvKeys: ["CLAUDE_OAUTH_MODEL_EFFORT", "CLAUDE_OAUTH_EFFORT"],
+    roleEnvKeys: ["CLAUDE_OAUTH_ROLE", "CLAUDE_OAUTH_DESCRIPTION"],
+  },
+  anthropic: {
+    prefix: "ANTHROPIC",
+    label: "Anthropic API (Claude)",
+    authMode: "api_key",
+    defaultBaseUrl: "https://api.anthropic.com",
+    defaultModel: "claude-opus-5-5",
+    defaultEffort: "",
+    defaultRole:
+      "Frontier architecture, complex debugging, and deep code review via pay-as-you-go Anthropic API",
+    baseUrlEnvKeys: ["ANTHROPIC_BRIDGE_BASE_URL", "CLAUDE_API_BASE_URL"],
+    apiKeyEnvKeys: ["ANTHROPIC_BRIDGE_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_API_KEY"],
+    modelEnvKeys: ["ANTHROPIC_BRIDGE_MODEL", "CLAUDE_API_MODEL", "ANTHROPIC_MODEL"],
+    effortEnvKeys: [
+      "ANTHROPIC_BRIDGE_MODEL_EFFORT",
+      "CLAUDE_API_MODEL_EFFORT",
+      "ANTHROPIC_MODEL_EFFORT",
+      "ANTHROPIC_EFFORT",
+    ],
+    roleEnvKeys: ["ANTHROPIC_BRIDGE_ROLE", "ANTHROPIC_ROLE", "ANTHROPIC_DESCRIPTION"],
+  },
+  xai: {
+    prefix: "XAI",
+    label: "xAI (Grok)",
+    authMode: "api_key",
+    defaultBaseUrl: "https://api.x.ai",
+    defaultModel: "grok-4.7",
+    defaultEffort: "",
+    defaultRole:
+      "High-intelligence reasoning, systems problem-solving, and independent cross-model verification",
+    baseUrlEnvKeys: ["XAI_BASE_URL", "GROK_BASE_URL"],
+    apiKeyEnvKeys: ["XAI_API_KEY", "GROK_API_KEY"],
+    modelEnvKeys: ["XAI_MODEL", "GROK_MODEL"],
+    effortEnvKeys: ["XAI_MODEL_EFFORT", "XAI_EFFORT", "GROK_MODEL_EFFORT"],
+    roleEnvKeys: ["XAI_ROLE", "GROK_ROLE", "XAI_DESCRIPTION"],
+  },
+  glm: {
+    prefix: "GLM",
+    label: "Z.ai / Zhipu (GLM-5.4)",
+    authMode: "api_key",
+    defaultBaseUrl: "https://api.z.ai/api/anthropic",
+    defaultModel: "glm-5.4",
+    defaultEffort: "",
+    defaultRole:
+      "General feature implementation, frontend/UI/Canvas/game code, multimodal coding",
+    baseUrlEnvKeys: ["GLM_BASE_URL", "ZAI_BASE_URL"],
+    apiKeyEnvKeys: ["GLM_API_KEY", "ZAI_API_KEY", "ZHIPU_API_KEY"],
+    modelEnvKeys: ["GLM_MODEL"],
+    effortEnvKeys: ["GLM_MODEL_EFFORT", "GLM_EFFORT"],
+    roleEnvKeys: ["GLM_ROLE", "GLM_DESCRIPTION"],
+  },
+  minimax: {
+    prefix: "MINIMAX",
+    label: "MiniMax (MiniMax-M4)",
+    authMode: "api_key",
+    defaultBaseUrl: "https://api.minimax.io/anthropic",
+    defaultModel: "MiniMax-M4",
+    defaultEffort: "",
+    defaultRole:
+      "1M-context repo-wide tracing, cross-module refactors, audits, spec/test alignment",
+    baseUrlEnvKeys: ["MINIMAX_BASE_URL"],
+    apiKeyEnvKeys: ["MINIMAX_API_KEY"],
+    modelEnvKeys: ["MINIMAX_MODEL"],
+    effortEnvKeys: ["MINIMAX_MODEL_EFFORT", "MINIMAX_EFFORT"],
+    roleEnvKeys: ["MINIMAX_ROLE", "MINIMAX_DESCRIPTION"],
+  },
+  deepseek: {
+    prefix: "DEEPSEEK",
+    label: "DeepSeek",
+    authMode: "api_key",
+    defaultBaseUrl: "https://api.deepseek.com/anthropic",
+    defaultModel: "deepseek-flash",
+    defaultEffort: "",
+    defaultRole:
+      "High-throughput coding, algorithms, backend services, and high price-performance parallel tracks",
+    baseUrlEnvKeys: ["DEEPSEEK_BASE_URL"],
+    apiKeyEnvKeys: ["DEEPSEEK_API_KEY"],
+    modelEnvKeys: ["DEEPSEEK_MODEL"],
+    effortEnvKeys: ["DEEPSEEK_MODEL_EFFORT", "DEEPSEEK_EFFORT"],
+    roleEnvKeys: ["DEEPSEEK_ROLE", "DEEPSEEK_DESCRIPTION"],
+  },
+  kimi: {
+    prefix: "KIMI",
+    label: "Moonshot AI (Kimi)",
+    authMode: "api_key",
+    defaultBaseUrl: "https://api.moonshot.ai/anthropic",
+    defaultModel: "kimi-k3.1-pro",
+    defaultEffort: "",
+    defaultRole:
+      "1M-context deep technical research, long-horizon agentic coding, and architecture synthesis",
+    baseUrlEnvKeys: ["KIMI_BASE_URL", "MOONSHOT_BASE_URL"],
+    apiKeyEnvKeys: ["KIMI_API_KEY", "MOONSHOT_API_KEY"],
+    modelEnvKeys: ["KIMI_MODEL", "MOONSHOT_MODEL"],
+    effortEnvKeys: ["KIMI_MODEL_EFFORT", "KIMI_EFFORT", "MOONSHOT_MODEL_EFFORT"],
+    roleEnvKeys: ["KIMI_ROLE", "MOONSHOT_ROLE", "KIMI_DESCRIPTION"],
+  },
+  qwen: {
+    prefix: "QWEN",
+    label: "Alibaba Cloud (Qwen)",
+    authMode: "api_key",
+    defaultBaseUrl: "https://dashscope-intl.aliyuncs.com/apps/anthropic",
+    defaultModel: "qwen4-max",
+    defaultEffort: "",
+    defaultRole:
+      "1M-context full-stack coding, multimodal reasoning, and large-scale code migrations",
+    baseUrlEnvKeys: ["QWEN_BASE_URL", "DASHSCOPE_BASE_URL"],
+    apiKeyEnvKeys: ["QWEN_API_KEY", "DASHSCOPE_API_KEY"],
+    modelEnvKeys: ["QWEN_MODEL", "DASHSCOPE_MODEL"],
+    effortEnvKeys: ["QWEN_MODEL_EFFORT", "QWEN_EFFORT", "DASHSCOPE_MODEL_EFFORT"],
+    roleEnvKeys: ["QWEN_ROLE", "DASHSCOPE_ROLE", "QWEN_DESCRIPTION"],
+  },
+  mimo: {
+    prefix: "MIMO",
+    label: "Xiaomi MiMo (mimo-v2.6-pro)",
+    authMode: "api_key",
+    defaultBaseUrl: "https://api.xiaomimimo.com/anthropic",
+    defaultModel: "mimo-v2.6-pro",
+    defaultEffort: "",
+    defaultRole:
+      "1M-context omni-modal reasoning, fast coding implementation, and cost-efficient parallel tracks",
+    baseUrlEnvKeys: ["MIMO_BASE_URL", "XIAOMI_MIMO_BASE_URL"],
+    apiKeyEnvKeys: ["MIMO_API_KEY", "XIAOMI_MIMO_API_KEY"],
+    modelEnvKeys: ["MIMO_MODEL", "XIAOMI_MIMO_MODEL"],
+    effortEnvKeys: ["MIMO_MODEL_EFFORT", "MIMO_EFFORT"],
+    roleEnvKeys: ["MIMO_ROLE", "MIMO_DESCRIPTION"],
+  },
+  hy4: {
+    prefix: "HY4",
+    label: "Tencent Hunyuan 4 (Hy4)",
+    authMode: "api_key",
+    defaultBaseUrl: "https://tokenhub.tencentmaas.com/plan/anthropic",
+    defaultModel: "hy4",
+    defaultEffort: "",
+    defaultRole:
+      "1M-context MoE coding, reasoning, multimodal understanding, and cross-model auditing",
+    baseUrlEnvKeys: ["HY4_BASE_URL", "HUNYUAN_BASE_URL"],
+    apiKeyEnvKeys: ["HY4_API_KEY", "HUNYUAN_API_KEY"],
+    modelEnvKeys: ["HY4_MODEL", "HUNYUAN_MODEL"],
+    effortEnvKeys: ["HY4_MODEL_EFFORT", "HY4_EFFORT", "HUNYUAN_MODEL_EFFORT"],
+    roleEnvKeys: ["HY4_ROLE", "HUNYUAN_ROLE", "HY4_DESCRIPTION"],
+  },
+  openrouter: {
+    prefix: "OPENROUTER",
+    label: "OpenRouter (Multi-Model Anthropic Gateway)",
+    authMode: "bearer",
+    defaultBaseUrl: "https://openrouter.ai/api",
+    defaultModel: "anthropic/claude-sonnet-5.5",
+    defaultEffort: "",
+    defaultRole:
+      "Universal multi-model routing via OpenRouter (supports any OpenRouter model slug over Anthropic Messages API)",
+    baseUrlEnvKeys: ["OPENROUTER_BASE_URL"],
+    apiKeyEnvKeys: ["OPENROUTER_API_KEY"],
+    modelEnvKeys: ["OPENROUTER_MODEL"],
+    effortEnvKeys: ["OPENROUTER_MODEL_EFFORT", "OPENROUTER_EFFORT"],
+    roleEnvKeys: ["OPENROUTER_ROLE", "OPENROUTER_DESCRIPTION"],
+  },
+};
+
+// Built-in prefixes, their aliases, and unrelated system env namespaces
+const RESERVED_PREFIXES = new Set([
+  "CLAUDE_OAUTH",
+  "ANTHROPIC",
+  "ANTHROPIC_BRIDGE",
+  "CLAUDE_API",
+  "CLAUDE",
+  "XAI",
+  "GROK",
+  "GLM",
+  "ZAI",
+  "ZHIPU",
+  "MINIMAX",
+  "DEEPSEEK",
+  "KIMI",
+  "MOONSHOT",
+  "QWEN",
+  "DASHSCOPE",
+  "MIMO",
+  "XIAOMI_MIMO",
+  "HY4",
+  "HUNYUAN",
+  "OPENROUTER",
+  "OPENAI",
+  "GEMINI",
+  "GOOGLE",
+  "CODEX",
+  "CODING_BRIDGE",
+  "CN_CODING_BRIDGE",
+  "ANTIGRAVITY",
+  "AGY",
+]);
+
+function getEnvFilePath() {
+  if (process.env.CODING_BRIDGE_ENV) return process.env.CODING_BRIDGE_ENV;
+  if (process.env.CN_CODING_BRIDGE_ENV) return process.env.CN_CODING_BRIDGE_ENV;
+  if (existsSync(DEFAULT_ENV_FILE)) return DEFAULT_ENV_FILE;
+  if (existsSync(LEGACY_ENV_FILE)) return LEGACY_ENV_FILE;
+  return DEFAULT_ENV_FILE;
+}
+
+function getCacheFilePath() {
+  return (
+    process.env.CODING_BRIDGE_CACHE ||
+    process.env.CN_CODING_BRIDGE_CACHE ||
+    DEFAULT_CACHE_FILE
+  );
+}
+
+function normalizeProviderSlug(raw) {
+  const slug = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/_/g, "-")
+    .replace(/[^a-z0-9-]/g, "")
+    .replace(/^-+|-+$/g, "");
+  return PROVIDER_ALIASES[slug] || slug;
+}
+
+function normalizeEffort(raw) {
+  if (typeof raw !== "string") return "";
+  const val = raw.trim().toLowerCase();
+  return VALID_EFFORTS.includes(val) ? val : "";
+}
+
+function normalizeAuthMode(raw, fallback = "api_key") {
+  if (typeof raw !== "string" || !raw.trim()) return fallback;
+  const val = raw.trim().toLowerCase();
+  if (val === "bearer" || val === "auth_token" || val === "token") return "bearer";
+  if (val === "oauth") return "oauth";
+  if (val === "api_key" || val === "x-api-key" || val === "bare") return "api_key";
+  return fallback;
+}
+
+function slugToWorkerName(slug) {
+  let clean = String(slug || "")
+    .trim()
+    .toLowerCase()
+    .replace(/_/g, "-")
+    .replace(/[^a-z0-9-]/g, "")
+    .replace(/^-+|-+$/g, "");
+  if (!clean || clean === "all" || clean === "coordinator") {
+    clean = `custom-${clean || "model"}`;
+  }
+  if (!/^[a-z0-9]/.test(clean)) {
+    clean = `m-${clean}`;
+  }
+  return `${clean.slice(0, 17).replace(/-+$/, "")}-worker`;
+}
+
+function parseDotEnvFile(filePath) {
+  const vars = {};
+  if (!existsSync(filePath)) return vars;
+  try {
+    const content = readFileSync(filePath, "utf8");
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const cleaned = line.startsWith("export ") ? line.slice(7).trim() : line;
+      const eqIdx = cleaned.indexOf("=");
+      if (eqIdx <= 0) continue;
+      const key = cleaned.slice(0, eqIdx).trim();
+      let val = cleaned.slice(eqIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      } else {
+        val = val.replace(/\s+#.*$/, "").trim();
+      }
+      if (key) vars[key] = val;
+    }
+  } catch (err) {
+    process.stderr.write(`[coding-bridge] failed to read ${filePath}: ${err.message}\n`);
+  }
+  return vars;
+}
+
+function pickConfigValue(keys, fileVars, { fileOnlyKeys = [] } = {}) {
+  for (const k of keys) {
+    if (fileVars[k] && fileVars[k].trim()) return fileVars[k].trim();
+  }
+  for (const k of keys) {
+    if (fileOnlyKeys.includes(k)) continue;
+    if (process.env[k] && process.env[k].trim()) return process.env[k].trim();
+  }
+  return "";
+}
+
+function discoverAllProviders() {
+  const envFile = getEnvFilePath();
+  const fileVars = parseDotEnvFile(envFile);
+  const providers = new Map();
+
+  // 1. Built-in providers
+  for (const [slug, spec] of Object.entries(BUILTIN_PROVIDERS)) {
+    const rawEffort = pickConfigValue(spec.effortEnvKeys, fileVars) || spec.defaultEffort;
+    const defaultEffort = normalizeEffort(rawEffort);
+    const effortWarning =
+      rawEffort && !defaultEffort
+        ? `Invalid ${spec.prefix}_MODEL_EFFORT="${rawEffort}" (expected one of: ${VALID_EFFORTS.join(", ")})`
+        : null;
+    const roleHint = pickConfigValue(spec.roleEnvKeys, fileVars) || spec.defaultRole;
+
+    if (spec.authMode === "oauth") {
+      const enabledRaw = pickConfigValue(spec.enabledEnvKeys || [], fileVars).toLowerCase();
+      const disabledByConfig = ["false", "0", "no", "off"].includes(enabledRaw);
+      const defaultModel = pickConfigValue(spec.modelEnvKeys, fileVars) || spec.defaultModel;
+
+      providers.set(slug, {
+        provider: slug,
+        envPrefix: spec.prefix,
+        label: spec.label,
+        authMode: "oauth",
+        isCustom: false,
+        envFile,
+        baseUrl: spec.defaultBaseUrl,
+        apiKey: "",
+        defaultModel,
+        defaultEffort,
+        effortWarning,
+        roleHint,
+        disabledByConfig,
+        configured: !disabledByConfig, // Actual OAuth login status is checked via `claude auth status`
+        missingFields: [],
+        suggestedWorkerName: "claude-oauth-worker",
+      });
+      continue;
+    }
+
+    const baseUrl = pickConfigValue(spec.baseUrlEnvKeys, fileVars) || spec.defaultBaseUrl;
+    const apiKey = pickConfigValue(spec.apiKeyEnvKeys, fileVars);
+    const defaultModel = pickConfigValue(spec.modelEnvKeys, fileVars) || spec.defaultModel;
+    const authModeRaw = pickConfigValue([`${spec.prefix}_AUTH_MODE`], fileVars);
+    const authMode = normalizeAuthMode(authModeRaw, spec.authMode);
+
+    const missing = [];
+    if (!apiKey) missing.push(`${spec.prefix}_API_KEY`);
+    if (!baseUrl) missing.push(`${spec.prefix}_BASE_URL`);
+    if (!defaultModel) missing.push(`${spec.prefix}_MODEL`);
+
+    providers.set(slug, {
+      provider: slug,
+      envPrefix: spec.prefix,
+      label: spec.label,
+      authMode,
+      isCustom: false,
+      envFile,
+      baseUrl,
+      apiKey,
+      defaultModel,
+      defaultEffort,
+      effortWarning,
+      roleHint,
+      disabledByConfig: false,
+      configured: missing.length === 0,
+      missingFields: missing,
+      suggestedWorkerName: slugToWorkerName(slug),
+    });
+  }
+
+  // 2. Dynamically discovered custom prefixes from env file (and process.env when both BASE_URL + API_KEY exist)
+  const customPrefixes = new Set();
+  const keyPattern =
+    /^([A-Z][A-Z0-9_]*)_(API_KEY|BASE_URL|MODEL_EFFORT|MODEL|EFFORT|AUTH_MODE|ROLE|DESCRIPTION)$/;
+
+  for (const key of Object.keys(fileVars)) {
+    const m = key.match(keyPattern);
+    if (!m) continue;
+    const prefix = m[1];
+    if (RESERVED_PREFIXES.has(prefix)) continue;
+    customPrefixes.add(prefix);
+  }
+
+  for (const key of Object.keys(process.env)) {
+    const m = key.match(/^([A-Z][A-Z0-9_]*)_BASE_URL$/);
+    if (!m) continue;
+    const prefix = m[1];
+    if (RESERVED_PREFIXES.has(prefix)) continue;
+    if (process.env[`${prefix}_BASE_URL`] && process.env[`${prefix}_API_KEY`]) {
+      customPrefixes.add(prefix);
+    }
+  }
+
+  for (const prefix of [...customPrefixes].sort()) {
+    const slug = normalizeProviderSlug(prefix);
+    if (!slug || providers.has(slug)) continue;
+
+    const baseUrl = pickConfigValue([`${prefix}_BASE_URL`], fileVars);
+    const apiKey = pickConfigValue([`${prefix}_API_KEY`], fileVars);
+    const defaultModel = pickConfigValue([`${prefix}_MODEL`], fileVars);
+    const rawEffort = pickConfigValue(
+      [`${prefix}_MODEL_EFFORT`, `${prefix}_EFFORT`],
+      fileVars
+    );
+    const defaultEffort = normalizeEffort(rawEffort);
+    const effortWarning =
+      rawEffort && !defaultEffort
+        ? `Invalid ${prefix}_MODEL_EFFORT="${rawEffort}" (expected one of: ${VALID_EFFORTS.join(", ")})`
+        : null;
+    const authMode = normalizeAuthMode(
+      pickConfigValue([`${prefix}_AUTH_MODE`], fileVars),
+      "api_key"
+    );
+    const roleHint =
+      pickConfigValue([`${prefix}_ROLE`, `${prefix}_DESCRIPTION`], fileVars) ||
+      `Custom Anthropic-compatible provider (${defaultModel || prefix})`;
+
+    const missing = [];
+    if (!baseUrl) missing.push(`${prefix}_BASE_URL`);
+    if (!apiKey) missing.push(`${prefix}_API_KEY`);
+    if (!defaultModel) missing.push(`${prefix}_MODEL`);
+
+    providers.set(slug, {
+      provider: slug,
+      envPrefix: prefix,
+      label: `${prefix} (${defaultModel || "unset model"})`,
+      authMode,
+      isCustom: true,
+      envFile,
+      baseUrl,
+      apiKey,
+      defaultModel,
+      defaultEffort,
+      effortWarning,
+      roleHint,
+      disabledByConfig: false,
+      configured: missing.length === 0,
+      missingFields: missing,
+      suggestedWorkerName: slugToWorkerName(slug),
+    });
+  }
+
+  return providers;
+}
+
+function resolveProviderConfig(rawProvider) {
+  const slug = normalizeProviderSlug(rawProvider);
+  const all = discoverAllProviders();
+  const cfg = all.get(slug);
+  if (!cfg) {
+    const available = [...all.keys()].join(", ");
+    throw new Error(
+      `Unknown provider "${rawProvider}". Available providers: ${available}. To add a custom provider, define <PREFIX>_BASE_URL, <PREFIX>_API_KEY, and <PREFIX>_MODEL in ${getEnvFilePath()}.`
+    );
+  }
+  return cfg;
+}
+
+function configFingerprint(cfg) {
+  return createHash("sha256")
+    .update(`${cfg.authMode}|${cfg.baseUrl}|${cfg.defaultModel}|${cfg.apiKey}`)
+    .digest("hex")
+    .slice(0, 16);
+}
+
+function readProbeCache() {
+  const path = getCacheFilePath();
+  if (!existsSync(path)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeProbeCache(cache) {
+  const path = getCacheFilePath();
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(cache, null, 2), { mode: 0o600 });
+  } catch (err) {
+    process.stderr.write(`[coding-bridge] failed to write probe cache: ${err.message}\n`);
+  }
+}
+
+async function probeAnthropicEndpoint(cfg, { timeoutMs = 15000 } = {}) {
+  const targetUrl = `${cfg.baseUrl.replace(/\/+$/, "")}/v1/messages`;
+  const start = Date.now();
+  const headers = {
+    "content-type": "application/json",
+    "anthropic-version": "2023-06-01",
+  };
+  if (cfg.authMode === "bearer") {
+    headers["authorization"] = `Bearer ${cfg.apiKey}`;
+  } else {
+    headers["x-api-key"] = cfg.apiKey;
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const resp = await fetch(targetUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: cfg.defaultModel,
+        max_tokens: 16,
+        messages: [{ role: "user", content: "Reply with OK" }],
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    const latencyMs = Date.now() - start;
+    const rawText = await resp.text();
+    let json = null;
+    try {
+      json = JSON.parse(rawText);
+    } catch {}
+
+    const looksLikeAnthropicMessage =
+      resp.ok && json && (json.type === "message" || Array.isArray(json.content));
+
+    if (looksLikeAnthropicMessage) {
+      return {
+        status: "verified",
+        ok: true,
+        auth_mode: cfg.authMode,
+        http_status: resp.status,
+        latency_ms: latencyMs,
+        endpoint_tested: targetUrl,
+        response_model: json.model || cfg.defaultModel,
+        checked_at: new Date().toISOString(),
+      };
+    }
+
+    const errMsg =
+      json?.error?.message ||
+      json?.message ||
+      truncateText(rawText.trim(), 300) ||
+      `HTTP ${resp.status}`;
+
+    return {
+      status: "failed",
+      ok: false,
+      auth_mode: cfg.authMode,
+      http_status: resp.status,
+      latency_ms: latencyMs,
+      endpoint_tested: targetUrl,
+      error: resp.ok
+        ? `Endpoint returned HTTP ${resp.status} but payload is not a valid Anthropic Messages response (check that ${cfg.envPrefix}_BASE_URL points to an Anthropic-compatible endpoint, not OpenAI /v1).`
+        : errMsg,
+      checked_at: new Date().toISOString(),
+    };
+  } catch (err) {
+    return {
+      status: "failed",
+      ok: false,
+      auth_mode: cfg.authMode,
+      http_status: null,
+      latency_ms: Date.now() - start,
+      endpoint_tested: targetUrl,
+      error:
+        err.name === "AbortError"
+          ? `Request timed out after ${timeoutMs}ms`
+          : err.message,
+      checked_at: new Date().toISOString(),
+    };
+  }
+}
+
+async function checkClaudeOAuthStatus(claudeBin) {
+  const env = { ...process.env, PATH: buildBasePathEnv(), NO_COLOR: "1" };
+  delete env.ANTHROPIC_BASE_URL;
+  delete env.ANTHROPIC_API_KEY;
+  delete env.ANTHROPIC_AUTH_TOKEN;
+
+  const res = await runProcess(claudeBin, ["auth", "status"], {
+    cwd: homedir(),
+    env,
+    timeoutSec: 15,
+  });
+
+  if (res.exitCode !== 0) {
+    return {
+      logged_in: false,
+      error: (res.stderr || res.stdout).trim() || "claude auth status failed",
+    };
+  }
+  try {
+    const parsed = JSON.parse(res.stdout.trim());
+    return {
+      logged_in: Boolean(parsed.loggedIn),
+      auth_method: parsed.authMethod || null,
+      api_provider: parsed.apiProvider || null,
+      subscription_type: parsed.subscriptionType || null,
+      email: parsed.email || null,
+      login_expires_at: parsed.loginExpiresAt || null,
+    };
+  } catch {
+    const raw = res.stdout.trim();
+    return {
+      logged_in: /logged\s*in|true/i.test(raw),
+      raw_status: truncateText(raw, 400),
+    };
+  }
+}
+
+function maskKey(key) {
+  if (!key) return "(missing)";
+  if (key.length <= 8) return "****";
+  return `${key.slice(0, 6)}...${key.slice(-4)}`;
+}
+
+function resolveClaudeBin() {
+  const candidates = [
+    process.env.CLAUDE_BIN,
+    "/opt/homebrew/bin/claude",
+    "/usr/local/bin/claude",
+    join(homedir(), ".local", "bin", "claude"),
+    join(homedir(), ".npm-global", "bin", "claude"),
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "claude";
+}
+
+function buildBasePathEnv() {
+  const extraPaths = [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    join(homedir(), ".local", "bin"),
+    join(homedir(), ".npm-global", "bin"),
+    "/usr/bin",
+    "/bin",
+  ];
+  const currentPath = process.env.PATH || "";
+  const parts = currentPath ? currentPath.split(":") : [];
+  for (const p of extraPaths) {
+    if (!parts.includes(p)) parts.push(p);
+  }
+  return parts.join(":");
+}
+
+function buildProviderEnv({ authMode, baseUrl, apiKey, model }) {
+  const env = {
+    ...process.env,
+    PATH: buildBasePathEnv(),
+    NO_COLOR: "1",
+    API_TIMEOUT_MS: "600000",
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+  };
+
+  delete env.CLAUDE_CODE_USE_BEDROCK;
+  delete env.CLAUDE_CODE_USE_VERTEX;
+  delete env.CLAUDE_CODE_USE_FOUNDRY;
+
+  if (authMode === "oauth") {
+    // Native `claude login` OAuth: clear any API key / custom base URL overrides
+    // so Claude Code authenticates directly against first-party Anthropic OAuth.
+    delete env.ANTHROPIC_BASE_URL;
+    delete env.ANTHROPIC_API_KEY;
+    delete env.ANTHROPIC_AUTH_TOKEN;
+    delete env.ANTHROPIC_MODEL;
+    delete env.ANTHROPIC_DEFAULT_HAIKU_MODEL;
+    delete env.ANTHROPIC_DEFAULT_SONNET_MODEL;
+    delete env.ANTHROPIC_DEFAULT_OPUS_MODEL;
+    delete env.CLAUDE_CODE_SUBAGENT_MODEL;
+    return env;
+  }
+
+  env.ANTHROPIC_BASE_URL = baseUrl;
+  env.ANTHROPIC_MODEL = model;
+  env.ANTHROPIC_DEFAULT_HAIKU_MODEL = model;
+  env.ANTHROPIC_DEFAULT_SONNET_MODEL = model;
+  env.ANTHROPIC_DEFAULT_OPUS_MODEL = model;
+  env.CLAUDE_CODE_SUBAGENT_MODEL = model;
+  delete env.CLAUDE_CODE_OAUTH_TOKEN;
+
+  if (authMode === "bearer") {
+    // OpenRouter & Bearer-token Anthropic gateways:
+    // ANTHROPIC_AUTH_TOKEN sends Authorization: Bearer; ANTHROPIC_API_KEY must be empty string.
+    env.ANTHROPIC_AUTH_TOKEN = apiKey;
+    env.ANTHROPIC_API_KEY = "";
+  } else {
+    // Standard Anthropic API / third-party x-api-key endpoints under `claude --bare`:
+    env.ANTHROPIC_API_KEY = apiKey;
+    delete env.ANTHROPIC_AUTH_TOKEN;
+  }
+
+  return env;
+}
+
+function buildBaseClaudeArgs({ authMode, model, effort, ephemeral, resumeSessionId }) {
+  const args = [];
+  if (authMode === "api_key") {
+    // Maximum isolation: skips keychain/OAuth, hooks, plugins, LSP, CLAUDE.md
+    args.push("--bare");
+  } else {
+    // `oauth` (needs keychain/OAuth) and `bearer` (needs ANTHROPIC_AUTH_TOKEN):
+    // isolate from user MCP servers, slash commands, and settings files without --bare.
+    args.push(
+      "--strict-mcp-config",
+      "--disable-slash-commands",
+      "--setting-sources",
+      ""
+    );
+  }
+
+  args.push("-p", "--output-format", "json");
+  if (resumeSessionId) {
+    args.push("--resume", resumeSessionId);
+  }
+  if (model) {
+    args.push("--model", model);
+  }
+  if (effort) {
+    args.push("--effort", effort);
+  }
+  if (ephemeral) {
+    args.push("--no-session-persistence");
+  }
+  return args;
+}
+
+function validateCwd(cwd) {
+  if (!cwd || typeof cwd !== "string") {
+    throw new Error("`cwd` is required and must be an absolute directory path.");
+  }
+  if (!isAbsolute(cwd)) {
+    throw new Error(`\`cwd\` must be an absolute path, got: ${cwd}`);
+  }
+  if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
+    throw new Error(`\`cwd\` does not exist or is not a directory: ${cwd}`);
+  }
+  return cwd;
+}
+
+function clampTimeoutSec(val) {
+  if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) {
+    return DEFAULT_TIMEOUT_SEC;
+  }
+  return Math.min(Math.max(10, Math.floor(val)), MAX_TIMEOUT_SEC);
+}
+
+function truncateText(str, maxChars = MAX_MESSAGE_CHARS) {
+  if (!str || str.length <= maxChars) return str || "";
+  const half = Math.floor(maxChars / 2) - 40;
+  return `${str.slice(0, half)}\n\n...[truncated ${str.length - maxChars} chars]...\n\n${str.slice(-half)}`;
+}
+
+function runProcess(bin, args, { cwd, env, stdinText, timeoutSec }) {
+  return new Promise((resolve) => {
+    const child = spawn(bin, args, {
+      cwd,
+      env: env || { ...process.env, PATH: buildBasePathEnv(), NO_COLOR: "1" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      setTimeout(() => {
+        if (!child.killed) {
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+        }
+      }, 5000).unref();
+    }, timeoutSec * 1000);
+
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+    });
+
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({
+        exitCode: -1,
+        stdout,
+        stderr: `${stderr}\nProcess spawn error: ${err.message}`.trim(),
+        timedOut,
+      });
+    });
+
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      resolve({
+        exitCode: code ?? (signal ? -1 : 0),
+        signal: signal || null,
+        stdout,
+        stderr,
+        timedOut,
+      });
+    });
+
+    if (stdinText !== undefined && stdinText !== null) {
+      child.stdin.write(stdinText, "utf8");
+    }
+    child.stdin.end();
+  });
+}
+
+function parseClaudeJsonOutput(stdout) {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const lines = trimmed.split(/\r?\n/).reverse();
+    for (const line of lines) {
+      const l = line.trim();
+      if (!l.startsWith("{")) continue;
+      try {
+        return JSON.parse(l);
+      } catch {}
+    }
+    return null;
+  }
+}
+
+function formatClaudeResult({
+  proc,
+  parsed,
+  provider,
+  authMode,
+  model,
+  effort,
+  baseUrl,
+  cwd,
+  fallbackSessionId,
+}) {
+  const isClaudeError = Boolean(parsed?.is_error);
+  const ok = !proc.timedOut && proc.exitCode === 0 && !isClaudeError;
+  const finalMessage =
+    typeof parsed?.result === "string"
+      ? parsed.result.trim()
+      : proc.stdout.trim();
+
+  const payload = {
+    ok,
+    provider,
+    auth_mode: authMode,
+    model: model || "(claude-cli-default)",
+    effort: effort || null,
+    base_url: baseUrl,
+    cwd,
+    session_id: parsed?.session_id || fallbackSessionId || null,
+    exit_code: proc.exitCode,
+    timed_out: proc.timedOut,
+    num_turns: parsed?.num_turns ?? null,
+    duration_ms: parsed?.duration_ms ?? null,
+    final_message: truncateText(finalMessage),
+    usage: parsed?.usage || null,
+  };
+
+  if (!ok) {
+    const errParts = [];
+    if (isClaudeError && parsed?.result) errParts.push(String(parsed.result));
+    if (proc.stderr.trim()) errParts.push(truncateText(proc.stderr.trim(), 4000));
+    if (errParts.length > 0) {
+      payload.errors = errParts;
+    }
+  }
+
+  return {
+    isError: !ok,
+    text: JSON.stringify(payload, null, 2),
+  };
+}
+
+function appendModePermissionArgs(args, mode, { allowWebSearch = false } = {}) {
+  if (mode === "readonly") {
+    args.push(
+      "--permission-mode",
+      "dontAsk",
+      "--allowedTools",
+      "Read",
+      "Grep",
+      "Glob",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git show*)",
+      "Bash(git log*)",
+      "--disallowedTools",
+      "Edit",
+      "Write",
+      "NotebookEdit",
+      "WebSearch",
+      "WebFetch"
+    );
+  } else if (mode === "accept-edits") {
+    args.push("--permission-mode", "acceptEdits", "--permission-prompts", "none");
+    if (!allowWebSearch) {
+      args.push("--disallowedTools", "WebSearch", "WebFetch");
+    }
+  } else {
+    args.push(
+      "--permission-mode",
+      "bypassPermissions",
+      "--allow-dangerously-skip-permissions"
+    );
+    if (!allowWebSearch) {
+      args.push("--disallowedTools", "WebSearch", "WebFetch");
+    }
+  }
+}
+
+async function pingEndpoint(baseUrl) {
+  const targetUrl = `${baseUrl.replace(/\/+$/, "")}/v1/messages`;
+  const start = Date.now();
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const resp = await fetch(targetUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    return {
+      reachable: true,
+      http_status: resp.status,
+      latency_ms: Date.now() - start,
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      error: err.message,
+      latency_ms: Date.now() - start,
+    };
+  }
+}
+
+async function handleBridgeStatus(input) {
+  const claudeBin = resolveClaudeBin();
+  const [ver, oauthStatus] = await Promise.all([
+    runProcess(claudeBin, ["--version"], { cwd: homedir(), timeoutSec: 15 }),
+    checkClaudeOAuthStatus(claudeBin),
+  ]);
+
+  const allProviders = discoverAllProviders();
+  const doPing = input?.ping === true;
+  const verifyNew = input?.verify_new !== false;
+  const forceVerify = input?.force_verify === true;
+  const cache = readProbeCache();
+  let cacheDirty = false;
+
+  const entries = [...allProviders.values()];
+  const results = await Promise.all(
+    entries.map(async (cfg) => {
+      if (cfg.authMode === "oauth") {
+        const isReady = !cfg.disabledByConfig && Boolean(oauthStatus.logged_in);
+        return [
+          cfg.provider,
+          {
+            provider: cfg.provider,
+            env_prefix: cfg.envPrefix,
+            auth_mode: "oauth",
+            is_custom: false,
+            configured: isReady,
+            disabled_by_config: cfg.disabledByConfig,
+            base_url: cfg.baseUrl,
+            default_model: cfg.defaultModel || "(claude-cli-default)",
+            default_effort: cfg.defaultEffort || null,
+            ...(cfg.effortWarning ? { effort_warning: cfg.effortWarning } : {}),
+            role_hint: cfg.roleHint,
+            suggested_worker_name: cfg.suggestedWorkerName,
+            oauth_status: oauthStatus,
+            anthropic_check: {
+              status: cfg.disabledByConfig
+                ? "disabled"
+                : oauthStatus.logged_in
+                  ? "verified"
+                  : "not_logged_in",
+              ok: isReady,
+              auth_mode: "oauth",
+            },
+          },
+        ];
+      }
+
+      let ping = null;
+      if (doPing && cfg.baseUrl) {
+        ping = await pingEndpoint(cfg.baseUrl);
+      }
+
+      let anthropicCheck;
+      if (!cfg.configured) {
+        anthropicCheck = {
+          status: "not_configured",
+          ok: false,
+          missing_fields: cfg.missingFields,
+        };
+      } else {
+        const fp = configFingerprint(cfg);
+        const cachedEntry = cache[cfg.provider];
+        if (!forceVerify && cachedEntry && cachedEntry.fingerprint === fp) {
+          anthropicCheck = {
+            ...cachedEntry.result,
+            cached: true,
+          };
+        } else if (verifyNew || forceVerify) {
+          const probe = await probeAnthropicEndpoint(cfg);
+          anthropicCheck = { ...probe, cached: false };
+          if (probe.ok) {
+            cache[cfg.provider] = { fingerprint: fp, result: probe };
+            cacheDirty = true;
+          }
+        } else {
+          anthropicCheck = {
+            status: "unverified",
+            ok: null,
+            cached: false,
+          };
+        }
+      }
+
+      return [
+        cfg.provider,
+        {
+          provider: cfg.provider,
+          env_prefix: cfg.envPrefix,
+          auth_mode: cfg.authMode,
+          is_custom: cfg.isCustom,
+          configured: cfg.configured,
+          missing_fields: cfg.missingFields,
+          api_key_preview: maskKey(cfg.apiKey),
+          base_url: cfg.baseUrl || null,
+          default_model: cfg.defaultModel || null,
+          default_effort: cfg.defaultEffort || null,
+          ...(cfg.effortWarning ? { effort_warning: cfg.effortWarning } : {}),
+          role_hint: cfg.roleHint,
+          suggested_worker_name: cfg.suggestedWorkerName,
+          anthropic_check: anthropicCheck,
+          ...(ping ? { ping } : {}),
+        },
+      ];
+    })
+  );
+
+  if (cacheDirty) {
+    writeProbeCache(cache);
+  }
+
+  const providersObj = Object.fromEntries(results);
+  const readyProviders = results
+    .filter(([, p]) => p.configured && p.anthropic_check?.ok !== false)
+    .map(([slug]) => slug);
+  const customProviders = results
+    .filter(([, p]) => p.is_custom)
+    .map(([slug]) => slug);
+
+  return {
+    isError: ver.exitCode !== 0,
+    text: JSON.stringify(
+      {
+        claude_bin: claudeBin,
+        claude_version: (ver.stdout || ver.stderr).trim(),
+        env_file: getEnvFilePath(),
+        env_file_exists: existsSync(getEnvFilePath()),
+        ready_providers: readyProviders,
+        builtin_providers: Object.keys(BUILTIN_PROVIDERS),
+        custom_providers_discovered: customProviders,
+        providers: providersObj,
+      },
+      null,
+      2
+    ),
+  };
+}
+
+async function assertProviderReady(cfg) {
+  if (cfg.authMode === "oauth") {
+    if (cfg.disabledByConfig) {
+      throw new Error(
+        `Provider "claude-oauth" is disabled via CLAUDE_OAUTH_ENABLED=false in ${cfg.envFile}.`
+      );
+    }
+    const status = await checkClaudeOAuthStatus(resolveClaudeBin());
+    if (!status.logged_in) {
+      throw new Error(
+        `Claude Code is not signed in via OAuth. Run \`claude login\` first, or use \`provider: "anthropic"\` with an API key.`
+      );
+    }
+    return;
+  }
+
+  if (!cfg.configured) {
+    throw new Error(
+      `Provider "${cfg.provider}" (${cfg.envPrefix}) is missing required config fields: ${cfg.missingFields.join(", ")}. Update ${cfg.envFile} (hot-reloaded on next call, no restart needed).`
+    );
+  }
+}
+
+async function handleAgentRun(input) {
+  const cfg = resolveProviderConfig(input.provider);
+  await assertProviderReady(cfg);
+
+  const cwd = validateCwd(input.cwd);
+  if (!input.prompt || typeof input.prompt !== "string" || !input.prompt.trim()) {
+    throw new Error("`prompt` is required.");
+  }
+
+  const model =
+    typeof input.model === "string" && input.model.trim()
+      ? input.model.trim()
+      : cfg.defaultModel;
+  const effort = normalizeEffort(input.effort) || cfg.defaultEffort || "";
+  const mode = ["edit", "readonly", "accept-edits"].includes(input.mode)
+    ? input.mode
+    : "edit";
+  const ephemeral = input.ephemeral === true;
+  const timeoutSec = clampTimeoutSec(input.timeout_seconds);
+
+  const args = buildBaseClaudeArgs({
+    authMode: cfg.authMode,
+    model,
+    effort,
+    ephemeral,
+  });
+  appendModePermissionArgs(args, mode, {
+    allowWebSearch: input.allow_web_search === true,
+  });
+
+  const proc = await runProcess(resolveClaudeBin(), args, {
+    cwd,
+    env: buildProviderEnv({
+      authMode: cfg.authMode,
+      baseUrl: cfg.baseUrl,
+      apiKey: cfg.apiKey,
+      model,
+    }),
+    stdinText: input.prompt,
+    timeoutSec,
+  });
+
+  const parsed = parseClaudeJsonOutput(proc.stdout);
+  return formatClaudeResult({
+    proc,
+    parsed,
+    provider: cfg.provider,
+    authMode: cfg.authMode,
+    model,
+    effort,
+    baseUrl: cfg.baseUrl,
+    cwd,
+  });
+}
+
+async function handleAgentReply(input) {
+  const cfg = resolveProviderConfig(input.provider);
+  await assertProviderReady(cfg);
+
+  const cwd = validateCwd(input.cwd);
+  if (
+    !input.session_id ||
+    typeof input.session_id !== "string" ||
+    !input.session_id.trim()
+  ) {
+    throw new Error("`session_id` is required.");
+  }
+  if (!input.prompt || typeof input.prompt !== "string" || !input.prompt.trim()) {
+    throw new Error("`prompt` is required.");
+  }
+
+  const model =
+    typeof input.model === "string" && input.model.trim()
+      ? input.model.trim()
+      : cfg.defaultModel;
+  const effort = normalizeEffort(input.effort) || cfg.defaultEffort || "";
+  const mode = ["edit", "readonly", "accept-edits"].includes(input.mode)
+    ? input.mode
+    : "edit";
+  const timeoutSec = clampTimeoutSec(input.timeout_seconds);
+  const sessionId = input.session_id.trim();
+
+  const args = buildBaseClaudeArgs({
+    authMode: cfg.authMode,
+    model,
+    effort,
+    ephemeral: false,
+    resumeSessionId: sessionId,
+  });
+  appendModePermissionArgs(args, mode, {
+    allowWebSearch: input.allow_web_search === true,
+  });
+
+  const proc = await runProcess(resolveClaudeBin(), args, {
+    cwd,
+    env: buildProviderEnv({
+      authMode: cfg.authMode,
+      baseUrl: cfg.baseUrl,
+      apiKey: cfg.apiKey,
+      model,
+    }),
+    stdinText: input.prompt,
+    timeoutSec,
+  });
+
+  const parsed = parseClaudeJsonOutput(proc.stdout);
+  return formatClaudeResult({
+    proc,
+    parsed,
+    provider: cfg.provider,
+    authMode: cfg.authMode,
+    model,
+    effort,
+    baseUrl: cfg.baseUrl,
+    cwd,
+    fallbackSessionId: sessionId,
+  });
+}
+
+async function handleAgentReview(input) {
+  const cfg = resolveProviderConfig(input.provider);
+  await assertProviderReady(cfg);
+
+  const cwd = validateCwd(input.cwd);
+  const target = ["uncommitted", "base", "commit"].includes(input.target)
+    ? input.target
+    : "uncommitted";
+  const model =
+    typeof input.model === "string" && input.model.trim()
+      ? input.model.trim()
+      : cfg.defaultModel;
+  const effort = normalizeEffort(input.effort) || cfg.defaultEffort || "";
+  const timeoutSec = clampTimeoutSec(input.timeout_seconds);
+
+  let scopeHint =
+    "Inspect all uncommitted changes using `git status` and `git diff`.";
+  if (target === "base") {
+    if (!input.base_branch) {
+      throw new Error("`base_branch` is required when `target` is 'base'.");
+    }
+    scopeHint = `Inspect all changes against base branch \`${input.base_branch}\` using \`git diff ${input.base_branch}...HEAD\`.`;
+  } else if (target === "commit") {
+    if (!input.commit_sha) {
+      throw new Error("`commit_sha` is required when `target` is 'commit'.");
+    }
+    scopeHint = `Inspect commit \`${input.commit_sha}\` using \`git show ${input.commit_sha}\`.`;
+  }
+
+  const reviewPrompt = [
+    "You are an independent, rigorous code reviewer running in strict read-only mode. Do NOT modify any files.",
+    scopeHint,
+    input.prompt && input.prompt.trim()
+      ? `\nAdditional review focus:\n${input.prompt.trim()}`
+      : "",
+    "",
+    "Report concrete findings grouped by severity (Critical / Major / Minor) with file paths and line numbers, or explicitly state LGTM if no issues are found.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const args = buildBaseClaudeArgs({
+    authMode: cfg.authMode,
+    model,
+    effort,
+    ephemeral: true,
+  });
+  appendModePermissionArgs(args, "readonly", { allowWebSearch: false });
+
+  const proc = await runProcess(resolveClaudeBin(), args, {
+    cwd,
+    env: buildProviderEnv({
+      authMode: cfg.authMode,
+      baseUrl: cfg.baseUrl,
+      apiKey: cfg.apiKey,
+      model,
+    }),
+    stdinText: reviewPrompt,
+    timeoutSec,
+  });
+
+  const parsed = parseClaudeJsonOutput(proc.stdout);
+  return formatClaudeResult({
+    proc,
+    parsed,
+    provider: cfg.provider,
+    authMode: cfg.authMode,
+    model,
+    effort,
+    baseUrl: cfg.baseUrl,
+    cwd,
+  });
+}
+
+const TOOLS = [
+  {
+    name: "coding_bridge_status",
+    description:
+      "Hot-discover all 11 built-in providers (`claude-oauth` via `claude login`, `anthropic`, `xai`, `glm`, `minimax`, `deepseek`, `kimi`, `qwen`, `mimo`, `hy4`, `openrouter`) plus any custom `<PREFIX>_*` Anthropic-compatible providers from ~/.config/coding-bridge.env. On first sight of any newly configured/changed API provider (when `verify_new` is true, default), runs a fast 16-token Anthropic `/v1/messages` handshake probe and caches verified providers.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        verify_new: {
+          type: "boolean",
+          default: true,
+          description:
+            "If true (default), run a fast Anthropic `/v1/messages` probe once for any newly configured or changed API provider not yet in cache.",
+        },
+        force_verify: {
+          type: "boolean",
+          default: false,
+          description:
+            "If true, bypass the probe cache and re-verify all configured API providers against their Anthropic `/v1/messages` endpoint.",
+        },
+        ping: {
+          type: "boolean",
+          default: false,
+          description:
+            "If true, also measure raw HTTPS reachability/latency even for unconfigured API providers.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "coding_agent_run",
+    description:
+      "Run a coding or research task using any ready built-in provider (`'claude-oauth'`, `'anthropic'`, `'xai'`, `'glm'`, `'minimax'`, `'deepseek'`, `'kimi'`, `'qwen'`, `'mimo'`, `'hy4'`, `'openrouter'`) or any custom `<PREFIX>_*` provider discovered from ~/.config/coding-bridge.env via isolated `claude -p`. Returns a `session_id` for `coding_agent_reply`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: {
+          type: "string",
+          description:
+            "Target provider slug (built-in: 'claude-oauth', 'anthropic', 'xai', 'glm', 'minimax', 'deepseek', 'kimi', 'qwen', 'mimo', 'hy4', 'openrouter'; or any custom prefix defined in ~/.config/coding-bridge.env). Call `coding_bridge_status` to list ready providers.",
+        },
+        prompt: {
+          type: "string",
+          description:
+            "Clear, self-contained task instructions including owned files, constraints, and verification commands.",
+        },
+        cwd: {
+          type: "string",
+          description:
+            "Absolute path to the repository or Swarm worker working copy directory.",
+        },
+        mode: {
+          type: "string",
+          enum: ["edit", "readonly", "accept-edits"],
+          default: "edit",
+          description:
+            "Execution permission mode: 'edit' (full non-interactive coding + tests), 'readonly' (read/search/git-diff only), or 'accept-edits' (file edits only, no shell).",
+        },
+        model: {
+          type: "string",
+          description:
+            "Optional model override (defaults to the provider's `<PREFIX>_MODEL`, or Claude Code default for `claude-oauth`).",
+        },
+        effort: {
+          type: "string",
+          enum: VALID_EFFORTS,
+          description:
+            "Optional reasoning effort override (low, medium, high, xhigh, max). Defaults to `<PREFIX>_MODEL_EFFORT` if set in ~/.config/coding-bridge.env.",
+        },
+        ephemeral: {
+          type: "boolean",
+          default: false,
+          description:
+            "If true, do not persist the session (disables `coding_agent_reply`). Default false.",
+        },
+        allow_web_search: {
+          type: "boolean",
+          default: false,
+          description:
+            "Keep false (default) so web search stays on Antigravity's native Google Search via Swarm board messages instead of external providers. Set true only if explicitly requested.",
+        },
+        timeout_seconds: {
+          type: "number",
+          default: DEFAULT_TIMEOUT_SEC,
+          description: "Execution timeout in seconds (10 to 590, default 540).",
+        },
+      },
+      required: ["provider", "prompt", "cwd"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "coding_agent_reply",
+    description:
+      "Continue an existing session returned by `coding_agent_run` on the same provider (built-in or custom) without losing context.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: {
+          type: "string",
+          description: "Same provider slug used in the original `coding_agent_run` call.",
+        },
+        session_id: {
+          type: "string",
+          description: "The `session_id` returned by `coding_agent_run`.",
+        },
+        prompt: {
+          type: "string",
+          description: "Follow-up instructions or verifier feedback.",
+        },
+        cwd: {
+          type: "string",
+          description: "Absolute path to the same workspace directory.",
+        },
+        mode: {
+          type: "string",
+          enum: ["edit", "readonly", "accept-edits"],
+          default: "edit",
+          description: "Execution permission mode (default 'edit').",
+        },
+        model: {
+          type: "string",
+          description: "Optional model override.",
+        },
+        effort: {
+          type: "string",
+          enum: VALID_EFFORTS,
+          description:
+            "Optional reasoning effort override (low, medium, high, xhigh, max). Defaults to `<PREFIX>_MODEL_EFFORT` if set.",
+        },
+        allow_web_search: {
+          type: "boolean",
+          default: false,
+          description:
+            "Keep false (default) so web search stays on Antigravity's native Google Search.",
+        },
+        timeout_seconds: {
+          type: "number",
+          default: DEFAULT_TIMEOUT_SEC,
+          description: "Execution timeout in seconds (10 to 590, default 540).",
+        },
+      },
+      required: ["provider", "session_id", "prompt", "cwd"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "coding_agent_review",
+    description:
+      "Run an independent read-only code review using any ready built-in or custom provider (ideal for Swarm @verifier cross-model auditing).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: {
+          type: "string",
+          description:
+            "Reviewer provider slug (e.g. 'claude-oauth', 'anthropic', 'xai', 'glm', 'minimax', 'deepseek', 'kimi', 'qwen', 'openrouter', or any custom provider).",
+        },
+        cwd: {
+          type: "string",
+          description: "Absolute path to the Git repository or working copy.",
+        },
+        target: {
+          type: "string",
+          enum: ["uncommitted", "base", "commit"],
+          default: "uncommitted",
+          description: "Diff scope to review.",
+        },
+        base_branch: {
+          type: "string",
+          description: "Base branch name (required when target is 'base').",
+        },
+        commit_sha: {
+          type: "string",
+          description: "Commit SHA (required when target is 'commit').",
+        },
+        prompt: {
+          type: "string",
+          description:
+            "Optional custom review instructions (e.g., security, concurrency, or edge cases).",
+        },
+        model: {
+          type: "string",
+          description: "Optional model override.",
+        },
+        effort: {
+          type: "string",
+          enum: VALID_EFFORTS,
+          description:
+            "Optional reasoning effort override (low, medium, high, xhigh, max). Defaults to `<PREFIX>_MODEL_EFFORT` if set.",
+        },
+        timeout_seconds: {
+          type: "number",
+          default: DEFAULT_TIMEOUT_SEC,
+          description: "Execution timeout in seconds (10 to 590, default 540).",
+        },
+      },
+      required: ["provider", "cwd"],
+      additionalProperties: false,
+    },
+  },
+];
+
+function sendMessage(msg) {
+  process.stdout.write(`${JSON.stringify(msg)}\n`);
+}
+
+function sendResult(id, result) {
+  sendMessage({ jsonrpc: "2.0", id, result });
+}
+
+function sendError(id, code, message) {
+  sendMessage({ jsonrpc: "2.0", id, error: { code, message } });
+}
+
+async function dispatchTool(toolName, args) {
+  if (toolName === "coding_bridge_status" || toolName === "status") {
+    return handleBridgeStatus(args);
+  }
+  if (toolName === "coding_agent_run" || toolName === "run") {
+    return handleAgentRun(args);
+  }
+  if (toolName === "coding_agent_reply" || toolName === "reply") {
+    return handleAgentReply(args);
+  }
+  if (toolName === "coding_agent_review" || toolName === "review") {
+    return handleAgentReview(args);
+  }
+  return null;
+}
+
+async function handleRequest(msg) {
+  const { id, method, params } = msg;
+  if (id === undefined || id === null) return;
+
+  try {
+    if (method === "initialize") {
+      const requestedVersion = params?.protocolVersion;
+      const protocolVersion =
+        typeof requestedVersion === "string" && requestedVersion.startsWith("202")
+          ? requestedVersion
+          : "2025-03-26";
+      sendResult(id, {
+        protocolVersion,
+        capabilities: { tools: {} },
+        serverInfo: SERVER_INFO,
+      });
+      return;
+    }
+
+    if (method === "ping") {
+      sendResult(id, {});
+      return;
+    }
+
+    if (method === "tools/list") {
+      sendResult(id, { tools: TOOLS });
+      return;
+    }
+
+    if (method === "tools/call") {
+      const toolName = params?.name;
+      const args = params?.arguments || {};
+      const res = await dispatchTool(toolName, args);
+      if (!res) {
+        sendError(id, -32601, `Unknown tool: ${toolName}`);
+        return;
+      }
+
+      sendResult(id, {
+        content: [{ type: "text", text: res.text }],
+        isError: Boolean(res.isError),
+      });
+      return;
+    }
+
+    sendError(id, -32601, `Method not found: ${method}`);
+  } catch (err) {
+    if (method === "tools/call") {
+      sendResult(id, {
+        content: [{ type: "text", text: `Error: ${err.message}` }],
+        isError: true,
+      });
+    } else {
+      sendError(id, -32603, err.message || "Internal error");
+    }
+  }
+}
+
+async function runCliMode(cliArgs) {
+  const toolName = cliArgs[0];
+  if (!toolName || toolName === "--help" || toolName === "-h") {
+    process.stdout.write(
+      [
+        "Usage: coding-bridge <status|run|reply|review> [--args '<json>' | --args-file <path> | stdin JSON]",
+        "Also accepts full MCP tool names: coding_bridge_status, coding_agent_run, coding_agent_reply, coding_agent_review.",
+      ].join("\n") + "\n"
+    );
+    process.exit(0);
+  }
+
+  let rawJson = "";
+  const argsIdx = cliArgs.indexOf("--args");
+  const fileIdx = cliArgs.indexOf("--args-file");
+  if (argsIdx !== -1 && cliArgs[argsIdx + 1] !== undefined) {
+    rawJson = cliArgs[argsIdx + 1];
+  } else if (fileIdx !== -1 && cliArgs[fileIdx + 1]) {
+    rawJson = readFileSync(cliArgs[fileIdx + 1], "utf8");
+  } else if (!process.stdin.isTTY) {
+    const chunks = [];
+    for await (const chunk of process.stdin) {
+      chunks.push(chunk);
+    }
+    rawJson = Buffer.concat(chunks).toString("utf8");
+  }
+
+  let parsedArgs = {};
+  if (rawJson.trim()) {
+    try {
+      parsedArgs = JSON.parse(rawJson);
+    } catch (err) {
+      process.stdout.write(
+        JSON.stringify({ ok: false, error: `Invalid JSON arguments: ${err.message}` }, null, 2) + "\n"
+      );
+      process.exit(1);
+    }
+  }
+
+  try {
+    const res = await dispatchTool(toolName, parsedArgs);
+    if (!res) {
+      process.stdout.write(
+        JSON.stringify({ ok: false, error: `Unknown tool: ${toolName}` }, null, 2) + "\n"
+      );
+      process.exit(1);
+    }
+    process.stdout.write(`${res.text}\n`);
+    process.exit(res.isError ? 1 : 0);
+  } catch (err) {
+    process.stdout.write(
+      JSON.stringify({ ok: false, error: err.message || String(err) }, null, 2) + "\n"
+    );
+    process.exit(1);
+  }
+}
+
+if (process.argv[2] === "--cli") {
+  runCliMode(process.argv.slice(3)).catch((err) => {
+    process.stdout.write(
+      JSON.stringify({ ok: false, error: err.message || String(err) }, null, 2) + "\n"
+    );
+    process.exit(1);
+  });
+} else {
+  const rl = createInterface({
+    input: process.stdin,
+    crlfDelay: Infinity,
+  });
+
+  let inFlight = 0;
+  let stdinEnded = false;
+
+  function maybeExit() {
+    if (stdinEnded && inFlight === 0) {
+      process.exit(0);
+    }
+  }
+
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch (err) {
+      sendError(null, -32700, `Parse error: ${err.message}`);
+      return;
+    }
+    inFlight++;
+    handleRequest(msg)
+      .catch((err) => {
+        process.stderr.write(`[coding-bridge] unhandled error: ${err.stack || err}\n`);
+      })
+      .finally(() => {
+        inFlight--;
+        maybeExit();
+      });
+  });
+
+  rl.on("close", () => {
+    stdinEnded = true;
+    maybeExit();
+  });
+}
