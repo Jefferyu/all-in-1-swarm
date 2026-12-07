@@ -52,7 +52,7 @@ and seeds `~/.config/coding-bridge.env` at `0600` — never overwriting credenti
 - **True parallelism** — every coding bee edits its own isolated `workspace: "share"` copy and reports over the live Swarm Message Board.
 - **Adversarial verification** — a *different model family* audits the diff and runs the real test suite before anything lands.
 - **Specialized routing** — web search stays on Antigravity's native Google Search; raster images go to Codex `image_gen`.
-- **Graceful degradation** — unconfigured backends are simply skipped, never fatal.
+- **Graceful degradation & native `/swarm` fallback** — fresh preflight on every run skips unlogged-in OAuth or missing-key providers (never spawning broken workers), and falls back seamlessly to Antigravity's original native `/swarm` if zero external providers are ready.
 
 ## Why not just use `/swarm`?
 

@@ -50,7 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/i
 - **真正的并行** —— 每个编码工蜂都在各自隔离的 `workspace: "share"` 工作副本中编辑，并通过实时 Swarm 消息看板汇报。
 - **对抗式验证** —— 由**另一个模型家族**审查 diff 并运行真实测试套件，通过后才落地。
 - **专业化路由** —— 网页搜索固定走 Antigravity 原生 Google 搜索；位图生成优先交给 Codex `image_gen`。
-- **优雅降级** —— 未配置的后端会被直接跳过，绝不致命。
+- **优雅降级与原生 `/swarm` 回退** —— 每次调用都会实时预检，严格跳过未登录 OAuth 或未配置 API Key 的后端（绝不派发未就绪的工蜂）；当所有外部模型都未登录/未配置时，自动无缝回退到 Antigravity 原生 `/swarm`。
 
 ## 为什么不只用原生 `/swarm`？
 

@@ -1115,12 +1115,23 @@ async function handleBridgeStatus(input) {
   const cache = readProbeCache();
   let cacheDirty = false;
 
+  const claudeAvailable = ver.exitCode === 0;
+  const grokAvailable = grokVer?.exitCode === 0;
   const entries = [...allProviders.values()];
   const results = await Promise.all(
     entries.map(async (cfg) => {
       if (cfg.authMode === "oauth") {
-        const status = cfg.provider === "grok-oauth" ? grokStatus : oauthStatus;
-        const isReady = !cfg.disabledByConfig && Boolean(status.logged_in);
+        const isGrok = cfg.provider === "grok-oauth";
+        const cliAvailable = isGrok ? grokAvailable : claudeAvailable;
+        const status = isGrok ? grokStatus : oauthStatus;
+        const isReady = cliAvailable && !cfg.disabledByConfig && Boolean(status.logged_in);
+        const checkStatus = cfg.disabledByConfig
+          ? "disabled"
+          : !cliAvailable
+            ? (isGrok ? "grok_cli_missing" : "claude_cli_missing")
+            : status.logged_in
+              ? "verified"
+              : (status.status || "not_logged_in");
         return [
           cfg.provider,
           {
@@ -1131,18 +1142,14 @@ async function handleBridgeStatus(input) {
             configured: isReady,
             disabled_by_config: cfg.disabledByConfig,
             base_url: cfg.baseUrl,
-            default_model: cfg.defaultModel || (cfg.provider === "grok-oauth" ? "(grok-cli-default)" : "(claude-cli-default)"),
+            default_model: cfg.defaultModel || (isGrok ? "(grok-cli-default)" : "(claude-cli-default)"),
             default_effort: cfg.defaultEffort || null,
             ...(cfg.effortWarning ? { effort_warning: cfg.effortWarning } : {}),
             role_hint: cfg.roleHint,
             suggested_worker_name: cfg.suggestedWorkerName,
             oauth_status: status,
             anthropic_check: {
-              status: cfg.disabledByConfig
-                ? "disabled"
-                : status.logged_in
-                  ? "verified"
-                  : (status.status || "not_logged_in"),
+              status: checkStatus,
               ok: isReady,
               auth_mode: "oauth",
             },
@@ -1161,6 +1168,12 @@ async function handleBridgeStatus(input) {
           status: "not_configured",
           ok: false,
           missing_fields: cfg.missingFields,
+        };
+      } else if (!claudeAvailable) {
+        anthropicCheck = {
+          status: "claude_cli_missing",
+          ok: false,
+          error: "Claude CLI (`claude`) is required to run Anthropic-compatible providers.",
         };
       } else {
         const fp = configFingerprint(cfg);
@@ -1214,24 +1227,31 @@ async function handleBridgeStatus(input) {
   }
 
   const providersObj = Object.fromEntries(results);
-  const readyProviders = results
-    .filter(([, p]) => p.configured && p.anthropic_check?.ok !== false)
+  const readyEntries = results.filter(
+    ([, p]) => p.configured && p.anthropic_check?.ok === true
+  );
+  const readyProviders = readyEntries.map(([slug]) => slug);
+  const readyWorkerNames = readyEntries.map(([, p]) => p.suggested_worker_name);
+  const unverifiedProviders = results
+    .filter(([, p]) => p.configured && p.anthropic_check?.ok === null)
     .map(([slug]) => slug);
   const customProviders = results
     .filter(([, p]) => p.is_custom)
     .map(([slug]) => slug);
 
   return {
-    isError: ver.exitCode !== 0,
+    isError: !claudeAvailable && !grokAvailable,
     text: JSON.stringify(
       {
-        grok_bin: grokVer?.exitCode === 0 ? grokBin : null,
-        grok_version: grokVer?.exitCode === 0 ? (grokVer.stdout || grokVer.stderr).trim() : null,
+        grok_bin: grokAvailable ? grokBin : null,
+        grok_version: grokAvailable ? (grokVer.stdout || grokVer.stderr).trim() : null,
         claude_bin: claudeBin,
         claude_version: (ver.stdout || ver.stderr).trim(),
         env_file: getEnvFilePath(),
         env_file_exists: existsSync(getEnvFilePath()),
         ready_providers: readyProviders,
+        ready_worker_names: readyWorkerNames,
+        unverified_providers: unverifiedProviders,
         builtin_providers: Object.keys(BUILTIN_PROVIDERS),
         custom_providers_discovered: customProviders,
         providers: providersObj,

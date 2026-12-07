@@ -120,6 +120,13 @@ jobs:
                   status = json.loads(result.stdout)
                   value = status[key]
                   assert isinstance(value, expected_type) and value, (script, key)
+                  if key == "codex_bin":
+                      assert status["logged_in"] is False, status
+                  if key == "builtin_providers":
+                      assert status["ready_providers"] == [], status["ready_providers"]
+                      assert status["ready_worker_names"] == [], status["ready_worker_names"]
+                      assert status["providers"]["claude-oauth"]["anthropic_check"]["ok"] is False
+                      assert status["providers"]["glm"]["anthropic_check"]["ok"] is False
           PY
 
       - name: Test Grok OAuth dispatch

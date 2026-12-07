@@ -352,8 +352,10 @@ async function handleCodexStatus() {
 
   const statusText = (login.stdout || login.stderr).trim();
   const loggedIn =
+    ver.exitCode === 0 &&
     login.exitCode === 0 &&
-    /logged in/i.test(statusText);
+    /logged in/i.test(statusText) &&
+    !/not logged in/i.test(statusText);
 
   return {
     isError: ver.exitCode !== 0,

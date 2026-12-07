@@ -19,28 +19,44 @@ When this skill is invoked, **you MUST act as the native Swarm Coordinator** and
 
 ---
 
-## Step 1: Preflight Readiness, Auto-Discovery & Swarm UI Setup
+## Step 1: Mandatory Fresh Preflight, Readiness Allowlist & Native Fallback
 
-Before adding workers, do these in parallel:
+**Run fresh preflight on EVERY `/all-in-1-swarm` invocation** — even if `/all-in-1-swarm` already ran earlier in the same conversation (OAuth sessions expire/sign out and `~/.config/coding-bridge.env` can change at any time). **NEVER rely on stale readiness from earlier turns.**
+
+Before adding ANY worker, do these in parallel:
 1. **Load `swarm_pane`** (read the built-in `swarm_pane` skill so the Swarm Overview UI renders properly).
-2. **Discover & verify external model bridges** in parallel:
+2. **Discover & verify external model bridges** in parallel (via MCP or `~/.local/bin/codex-bridge status` + `~/.local/bin/coding-bridge status --args '{"verify_new":true}'`):
    - Call `codex_status` on MCP server `codex-bridge_codex`
    - Call `coding_bridge_status(verify_new: true)` on MCP server `coding-bridge_models`
      - Checks native Claude OAuth (`claude auth status` → `claude-oauth`), native Grok OAuth (`grok models` with `XAI_API_KEY` unset → `grok-oauth`, exposed as `grok-oauth-worker`), all built-in API providers (`anthropic`, `xai`, `glm`, `minimax`, `deepseek`, `kimi`, `qwen`, `mimo`, `hy4`, `openrouter`), and **any custom `<PREFIX>_*`** entries in `~/.config/coding-bridge.env`.
      - On the first run after any API provider is added/changed, automatically performs a fast 16-token **Anthropic `/v1/messages` handshake test** (using `x-api-key` or `Authorization: Bearer` per `auth_mode`) and caches verified providers.
-     - Inspect `ready_providers`, `custom_providers_discovered`, and each provider's `anthropic_check`, `oauth_status`, `default_model`, `default_effort`, `role_hint`, and `suggested_worker_name`.
-3. **Inspect available Antigravity worker models** with `swarm(action="models")` if you need the exact model name for lightweight shell workers (prefer **`Gemini 4 Hydrogen`** for workers that delegate to MCP bridges).
+     - Inspect `ready_providers`, `ready_worker_names`, `custom_providers_discovered`, and each provider's `anthropic_check`, `oauth_status`, `default_model`, `default_effort`, `role_hint`, and `suggested_worker_name`.
+3. **Inspect available Antigravity worker models** with `swarm(action="models")` if you need the exact model name for lightweight shell workers (prefer **`Gemini 4 Hydrogen`** for workers that delegate to external bridges, or your normal capable Antigravity models if falling back to a native swarm).
 4. **Name the swarm** with `swarm(action="title", title="<short clear title>")`.
 
-**Graceful degradation:** If any configured provider fails its Anthropic `/v1/messages` check or OAuth status check (`claude auth status`, `grok models` — e.g. `grok` not installed or `grok login` not completed), or is missing required fields, briefly report the exact diagnostic to the user once and exclude it—never spawn a broken worker or stall the swarm.
+### Hard Readiness Allowlist Gate (Zero Unlogged-In / Unconfigured Workers)
+Build the exact **Verified Ready Allowlist** from *this turn's* preflight output before calling `swarm(action="add")`:
+- **Codex (`codex-worker`, `codex-assets`)** is allowed **ONLY** when `codex_status.logged_in === true`.
+- **Any `coding-bridge` provider** (`claude-oauth`, `grok-oauth`, `anthropic`, `xai`, `glm`, `minimax`, `deepseek`, `kimi`, `qwen`, `mimo`, `hy4`, `openrouter`, `<custom>`) is allowed **ONLY** when its exact provider slug appears in `coding_bridge_status.ready_providers` (meaning OAuth is actively logged in, or an API key is configured + `/v1/messages` probe returned `ok: true` + required CLI is installed).
+- **NEVER spawn an external worker outside this Verified Ready Allowlist** — not for auto-routing, not for `@verifier`, not for `codex-assets`, and **not even if the user explicitly names that provider in the prompt**.
+  - Example: If `claude-oauth` is not logged in, NEVER spawn `claude-oauth-worker` or any worker calling `provider: "claude-oauth"`. If `GLM_API_KEY` is missing, NEVER spawn `glm-worker`.
+  - If the user explicitly requested a provider that is NOT ready, report the exact 1-line reason + fix (`claude login`, `codex login`, `grok login`, or setting `<PREFIX>_API_KEY` in `~/.config/coding-bridge.env`) once and route that track to a verified ready provider or native Antigravity.
+
+### Zero-External Fallback to Original Native `/swarm`
+If **ZERO** external providers are ready (`codex_status.logged_in !== true` **AND** `coding_bridge_status.ready_providers` is empty `[]`, or both bridge tools/CLIs fail):
+1. **Do NOT spawn any external bridge worker, do NOT stall, and do NOT abort.**
+2. Briefly note in 1–2 lines that no external providers are currently logged in or configured (mentioning `codex login`, `claude login`, `grok login`, or `~/.config/coding-bridge.env` if the user wants to enable external models later), and **fall back seamlessly to the original native Antigravity `/swarm`**.
+3. Run a pure native Antigravity swarm:
+   - Spawn native Antigravity workers directly with normal capable Antigravity models (do NOT pin them to lightweight bridge-wrapper shells and do NOT instruct them to call `codex-bridge` or `coding-bridge`).
+   - Keep native `search_web`, native `image-generator` (never `codex-assets`), native `@verifier`, and `@monitor`.
 
 ---
 
 ## Step 2: Model Routing & Task Decomposition
 
 ### Precedence Rule
-1. **User-specified assignments ALWAYS win.** If the user names which model or provider handles which track after `/all-in-1-swarm` (e.g., "Codex does backend, Claude OAuth does architecture/review, GLM does UI, DeepSeek writes tests"), follow their assignment verbatim.
-2. **Auto-routing when unspecified.** Use your judgment as the current conversation's main model (Coordinator) to split the task into clean, non-overlapping tracks and assign them across the **verified ready workers** from `codex_status` and `coding_bridge_status`:
+1. **User-specified assignments ALWAYS win — strictly among verified ready providers.** If the user names which model or provider handles which track after `/all-in-1-swarm` (e.g., "Codex does backend, Claude OAuth does architecture/review, GLM does UI, DeepSeek writes tests"), verify each requested provider against Step 1's Verified Ready Allowlist first: follow every ready assignment verbatim, and never spawn a worker for any requested provider that is not logged in / missing an API key (report once and re-route to a ready provider or native Antigravity).
+2. **Auto-routing when unspecified.** Split the task into clean, non-overlapping tracks and assign them **strictly from the verified ready providers** returned by this turn's `codex_status` and `coding_bridge_status` (or fall back to original native Antigravity `/swarm` when zero external providers are ready):
 
 | Roster Name | Backing Engine & MCP Server | Default Model | Best Assigned To |
 | :--- | :--- | :--- | :--- |
@@ -67,13 +83,13 @@ Before adding workers, do these in parallel:
 
 ## Step 3: Specialized Capability Priorities (Image Gen & Web Search)
 
-### A. Mandatory Image Generation Priority (`codex_generate_image`)
+### A. Mandatory Image Generation Priority (`codex_generate_image` when Codex is ready)
 Whenever **any** part of the user's task needs raster image generation or editing (illustrations, CGs, sprites, icons, UI mockups, covers, transparent-background cutouts):
-1. **ALWAYS prioritize `codex_generate_image`** on `codex-bridge_codex` (via a dedicated `codex-assets` or `codex-worker` worker).
+1. **When `codex_status.logged_in === true`, ALWAYS prioritize `codex_generate_image`** on `codex-bridge_codex` (via a dedicated `codex-assets` or `codex-worker` worker).
 2. Instruct the worker to:
    - Pass exact `cwd`, `output_path` (inside its workspace), `size`, `transparent` (`true` for sprites/cutouts), and `reference_images` (for style lock or edits).
    - Inspect the returned `exists`, `width`, `height`, `has_alpha`, and save the `thread_id` for iterative refinement via `codex_reply`.
-3. Only fall back to Antigravity's built-in `image-generator` if `codex-bridge_codex` is unavailable or `codex_generate_image` returns an unrecoverable error.
+3. If `codex_status.logged_in !== true` (do NOT spawn `codex-assets`), or if `codex_generate_image` returns an unrecoverable error, fall back directly to Antigravity's built-in `image-generator`.
 
 ### B. Mandatory Web Search Priority (Native Antigravity Only — Never External Providers)
 Google Search via Antigravity's native `search_web` (and `browser` subagent when interactive pages are needed) is the strongest search backend. Therefore:
@@ -100,22 +116,22 @@ Follow these strict native Swarm operational rules:
    - This gives **100% true multi-worker parallelism** inside isolated `workspace: "share"` copies, full Swarm Graph visibility, direct peer-to-peer `@verifier` fix loops, and **zero MCP permission errors visible to the user**.
    - **Silent fallback**: Only if a worker encounters an OS terminal-sandbox network block, it quietly asks `@coordinator` on the board, and the Coordinator dispatches that call asynchronously via `define_subagent(..., EnableMCPTools: true)` / `call_mcp_tool`.
 2. **Coordinator stays lightweight and responsive**: Do not do heavy technical work inline; keep coordinator turns short (brief, judge, land, report).
-3. **Lightweight shell model**: Pass `model: "Gemini 4 Hydrogen"` (or the lightest available model with quota from `swarm(action="models")`) when adding external-model Swarm workers and `@monitor` so Antigravity quota is preserved while external engines do the heavy lifting.
-3. **Workspace isolation**:
+3. **Lightweight shell model (external-backed workers only)**: Pass `model: "Gemini 4 Hydrogen"` (or the lightest available model with quota from `swarm(action="models")`) when adding external-model Swarm workers and `@monitor` so Antigravity quota is preserved while external engines do the heavy lifting. When running in **native Antigravity fallback mode** (zero external providers ready), use capable native Antigravity models directly instead.
+4. **Workspace isolation**:
    - Give every worker that edits files or generates assets `workspace: "share"` (each gets its own working copy) and tell it to commit its own change in its workspace.
    - Give read-only investigators, `@verifier`, and `@monitor` `workspace: "inherit"`.
-4. **Explicit `cwd`, session handle, and peer handoffs in every brief**:
+5. **Explicit `cwd`, session handle, and peer handoffs in every brief**:
    - A worker starts fresh and sees ONLY its brief. Every external-backed worker brief MUST state:
      - Exact owned files/directories and forbidden files
      - To resolve its own exact absolute workspace root path first and pass it as `cwd` to `codex_run` / `codex_generate_image` / `coding_agent_run`
      - To post a concise completion message starting with `[done]` after the `@mention`, including changed files, verification output, and its `thread_id` (Codex) or `session_id` (`coding-bridge`)
      - **`@name` is a wakeup doorbell, never a CC**: tell authors to `@mention` `@verifier` when ready (and tag `@coordinator` only on blockers, decisions, or when no verifier exists); tell `@verifier` to tag the specific author on issues and `@coordinator [done] ...` once approved
      - When `@verifier` requests revisions, resume via `codex_reply` or `coding_agent_reply` using the saved ID rather than restarting from scratch
-5. **Cross-model `@verifier`**:
-   - Pair authors with a verifier from a **different model family** (e.g., `codex_review` auditing `glm-worker` + `minimax-worker` diffs, or `coding_agent_review(provider="grok-oauth"|"minimax"|"glm"|"<custom>")` auditing `codex-worker` diffs — `grok-oauth` reviews run under `--sandbox read-only --disable-web-search` with the bridge supplying the git diff), plus running the real test/build suite.
-6. **Add `@monitor`** (when `swarm_monitor` is in your skill list):
+6. **Cross-model `@verifier` (strictly from Verified Ready Allowlist or native Antigravity)**:
+   - Pair authors with a **verified ready** verifier from a **different model family** (e.g., `codex_review` when `codex_status.logged_in === true`, or `coding_agent_review(provider="...")` using a provider in `coding_bridge_status.ready_providers` — `grok-oauth` reviews run under `--sandbox read-only --disable-web-search` with the bridge supplying the git diff), plus running the real test/build suite. If no second external model family is ready (or in native fallback mode), run `@verifier` natively on Antigravity.
+7. **Add `@monitor`** (when `swarm_monitor` is in your skill list):
    - Add `monitor` (on `Gemini 4 Hydrogen`, `workspace: "inherit"`) with brief: `"You are this swarm's stall monitor. Load the swarm_monitor skill and follow it. Post only to break a stall."` Do not load `swarm_monitor` yourself.
-7. **Write `plan.json` & show `open_board`**:
+8. **Write `plan.json` & show `open_board`**:
    - Write `<appData>/brain/<your conversation id>/.system_generated/swarm/plan.json` per `swarm_pane`.
    - Remember `post_message`, `read_board`, and `swarm_wait` arrive one turn *after* the first `swarm add`—on the turn that creates the swarm, add all workers + `monitor`, write `plan.json`, and end your reply with the exact `open_board` value from your latest `add` or `status` result on its own line.
 

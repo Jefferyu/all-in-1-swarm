@@ -122,6 +122,7 @@ You are @monitor, the swarm stall monitor. Load the `swarm_monitor` skill and fo
   - `codex-worker` (`sandbox: "read-only"`) → deep root-cause / concurrency / edge-case analysis
   - `grok-oauth-worker` (`mode: "readonly"` → `--sandbox read-only --disable-web-search`) → architecture/code audit and independent review without API-key billing
   - `glm-worker` (`mode: "readonly"`) → UI / API / config surface audit
-- **Degraded Mode (Missing Key / Failed Anthropic Probe / OAuth Not Logged In)**:
-  - Check `codex_status` and `coding_bridge_status(verify_new: true)` first (for `grok-oauth`, confirm `grok` is installed and `grok models` succeeds with `XAI_API_KEY` unset; otherwise run `grok login` or `grok login --device-auth`).
-  - Skip any unconfigured or failed provider cleanly, report the diagnostic once in the coordinator's opening message, and keep the swarm moving.
+- **Degraded Mode & Zero-External Fallback (Missing Key / Failed Anthropic Probe / OAuth Not Logged In)**:
+  - Always run fresh `codex_status` and `coding_bridge_status(verify_new: true)` on **every** `/all-in-1-swarm` invocation (never trust earlier-turn memory).
+  - Strictly allowlist external workers to `codex_status.logged_in === true` and `coding_bridge_status.ready_providers` (`anthropic_check.ok === true`). Never spawn a worker for an unlogged-in OAuth provider (`claude-oauth`, `grok-oauth`, `codex`) or a provider missing its API key (e.g. `glm` without `GLM_API_KEY`).
+  - If **zero** external providers are ready, report briefly in 1–2 lines and fall back seamlessly to the original native Antigravity `/swarm` (native Antigravity workers, native `search_web` / `image-generator`, native `@verifier`, and `@monitor`).
