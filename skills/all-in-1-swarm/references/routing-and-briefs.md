@@ -12,9 +12,12 @@ Use these templates when calling `swarm(action="add", ...)` so every external-ba
 | **Codex Image Generation (Priority)** | `codex-bridge_codex` | `codex_generate_image`, `codex_reply` | `cwd` (abs path), `output_path`, `prompt`, `size` (`1024x1024`, `1536x1024`, `1024x1536`, `2048x2048`, `auto`), `transparent` (`bool`), `reference_images` (`string[]`), optional `reasoning_effort` (default `low`) |
 | **Codex Code Review** | `codex-bridge_codex` | `codex_review` | `cwd`, `target` (`uncommitted` \| `base` \| `commit`), optional `base_branch`, `commit_sha`, `prompt`, `model`, `reasoning_effort` |
 | **Claude Native OAuth / Anthropic API** | `coding-bridge_models` | `coding_bridge_status`, `coding_agent_run`, `coding_agent_reply`, `coding_agent_review` | `provider: "claude-oauth"` (`claude login` subscription) or `"anthropic"` (`ANTHROPIC_API_KEY`), `cwd`, `prompt`, `mode`, optional `model`, `effort` (`low`..`max`). `WebSearch`/`WebFetch` disabled by default. |
-| **Built-In Labs (xAI, GLM, MiniMax, DeepSeek, Kimi, Qwen, MiMo, Hy4) & OpenRouter** | `coding-bridge_models` | `coding_bridge_status(verify_new: true)`, `coding_agent_run`, `coding_agent_reply`, `coding_agent_review` | `provider`: `"xai"` \| `"glm"` \| `"minimax"` \| `"deepseek"` \| `"kimi"` \| `"qwen"` \| `"mimo"` \| `"hy4"` \| `"openrouter"` (Bearer auth), `cwd`, `prompt`, `mode`, optional `model`, `effort` (`<PREFIX>_MODEL_EFFORT`). `WebSearch`/`WebFetch` disabled by default. |
+| **Grok Native OAuth (official `grok` CLI — `grok login`)** | `coding-bridge_models` | `coding_bridge_status`, `coding_agent_run`, `coding_agent_reply`, `coding_agent_review` | `provider: "grok-oauth"` (aliases `"grok-build"`, `"xai-oauth"`) → worker `grok-oauth-worker`, `cwd`, `prompt`, `mode`, optional `model` (`GROK_OAUTH_MODEL`, e.g. `grok-4.6`; else `grok` CLI default), `effort` (`none`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max`). Runs `grok -p <prompt> --output-format json --cwd <PATH>` directly (no API key; `XAI_API_KEY`/`GROK_API_KEY` stripped). `readonly`/`review`: `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search`, bridge supplies the git diff. `--disable-web-search` by default in every mode. `ephemeral: true` is unsupported. |
+| **Built-In Labs (xAI, GLM, MiniMax, DeepSeek, Kimi, Qwen, MiMo, Hy4) & OpenRouter** | `coding-bridge_models` | `coding_bridge_status(verify_new: true)`, `coding_agent_run`, `coding_agent_reply`, `coding_agent_review` | `provider`: `"xai"` (`XAI_API_KEY` pay-as-you-go; alias `grok`) \| `"glm"` \| `"minimax"` \| `"deepseek"` \| `"kimi"` \| `"qwen"` \| `"mimo"` \| `"hy4"` \| `"openrouter"` (Bearer auth), `cwd`, `prompt`, `mode`, optional `model`, `effort` (`<PREFIX>_MODEL_EFFORT`). `WebSearch`/`WebFetch` disabled by default. |
 | **Custom Anthropic Provider (`<PREFIX>_*`)** | `coding-bridge_models` | `coding_bridge_status(verify_new: true)`, `coding_agent_run`, `coding_agent_reply`, `coding_agent_review` | `provider: "<slug>"` (auto-discovered from `~/.config/coding-bridge.env`), `cwd`, `prompt`, `mode`, optional `model` (`<PREFIX>_MODEL`), `effort` (`<PREFIX>_MODEL_EFFORT`), optional `<PREFIX>_AUTH_MODE=api_key\|bearer`. `WebSearch`/`WebFetch` disabled by default. |
 | **Web Search & Live Docs (Priority)** | Native Antigravity (`@web-researcher`) | `search_web`, `browser` subagent | Runs on native Antigravity (Google Search); posts structured findings + URLs to the Swarm board (`#seq`) for external coding workers to consume. |
+
+**`grok-oauth` vs `xai` — same Grok family, different billing.** `grok-oauth` (`@grok-oauth-worker`) = your xAI/SuperGrok **subscription** through the official `grok` (`grok-build`) CLI's built-in OAuth (`grok login` → `~/.grok/auth.json`; `grok logout` clears it) — no API key, no API-key billing. `xai` (`@xai-worker`) = `XAI_API_KEY` **pay-as-you-go** API via `https://api.x.ai` through the Claude-compatible bridge. The alias `grok` still selects `xai`; use `grok-build` or `xai-oauth` for the OAuth provider. Both can be configured side by side in the same swarm. Readiness comes from `coding_bridge_status` (`grok models` run with `XAI_API_KEY` unset); `GROK_OAUTH_ENABLED=false` opts out, and `GROK_BIN` (bridge server environment; pinned by `install.sh`) overrides binary discovery.
 
 ---
 
@@ -57,7 +60,10 @@ You are @codex-assets, responsible for generating/editing raster image assets vi
 5. Post the asset table (path, dimensions, alpha, `thread_id`) as `@verifier [done] <summary>` (tag `@coordinator` only if blocked or no verifier exists).
 ```
 
-### C. `coding-bridge` Provider Worker (`claude-oauth`, `anthropic`, `xai`, `glm`, `minimax`, `deepseek`, `kimi`, `qwen`, `mimo`, `hy4`, `openrouter`, or `<custom>`)
+### C. `coding-bridge` Provider Worker (`claude-oauth`, `grok-oauth`, `anthropic`, `xai`, `glm`, `minimax`, `deepseek`, `kimi`, `qwen`, `mimo`, `hy4`, `openrouter`, or `<custom>`)
+
+> For `provider: "grok-oauth"` (aliases `grok-build` / `xai-oauth`; worker `@grok-oauth-worker`) the shim drives the official `grok` (`grok-build`) CLI via `grok -p ... --output-format json` — subscription OAuth from `grok login`, no API key. Use `"mode":"readonly"` for `--sandbox read-only --disable-web-search` audits; `"edit"` maps to `--always-approve` and `"accept-edits"` to `--permission-mode acceptEdits`. Resume with the returned `session_id` (`grok -r`); do **not** pass `ephemeral: true` (unsupported for this provider).
+
 ```text
 You are @<worker_name>, backed by provider `<provider>` via `~/.local/bin/coding-bridge` (do NOT call MCP tools; run the local CLI via `run_command`).
 1. Own ONLY: <owned files/directories>. Do NOT edit: <forbidden files>.
@@ -67,7 +73,7 @@ You are @<worker_name>, backed by provider `<provider>` via `~/.local/bin/coding
    {"provider":"<provider>","cwd":"<ABS_CWD>","mode":"edit","prompt":"<full task spec + acceptance criteria + verification command. Do NOT run web searches; ask @web-researcher on the board if you need external docs>"}
    EOF
    ```
-   (Use `"mode":"readonly"` for audit/research; optionally include `"model"` or `"effort"` to override `~/.config/coding-bridge.env` defaults.)
+   (Use `"mode":"readonly"` for audit/research; optionally include `"model"` or `"effort"` to override `~/.config/coding-bridge.env` defaults — for `grok-oauth` these are `GROK_OAUTH_MODEL` / `GROK_OAUTH_MODEL_EFFORT`.)
 3. Post a concise report on the board as `@verifier [done] <summary>` (tag `@coordinator` only if blocked or no verifier exists) with:
    - changed files / findings summary & branch/commit info
    - verification output
@@ -105,6 +111,7 @@ You are @monitor, the swarm stall monitor. Load the `swarm_monitor` skill and fo
 
 - **Full-stack / Game / Multi-module Feature**:
   - `codex-worker` → core logic / state machine / backend / critical algorithms
+  - `grok-oauth-worker` → architecture/code/debug tracks that benefit from fast Grok reasoning, or an independent cross-model reviewer (subscription OAuth — no API-key billing once `grok login` is done)
   - `glm-worker` → UI / frontend / Canvas / gameplay scripts / styling
   - `minimax-worker` → cross-module integration, data/schema consistency, docs/tests, or repo-wide refactor
   - Custom `<provider>-worker` → matched against `<PREFIX>_ROLE` or assigned an independent parallel track / verifier slot
@@ -113,7 +120,8 @@ You are @monitor, the swarm stall monitor. Load the `swarm_monitor` skill and fo
 - **Repo-Wide Investigation / Bug Hunt**:
   - `minimax-worker` (`mode: "readonly"`) → wide-context architecture & dependency tracing
   - `codex-worker` (`sandbox: "read-only"`) → deep root-cause / concurrency / edge-case analysis
+  - `grok-oauth-worker` (`mode: "readonly"` → `--sandbox read-only --disable-web-search`) → architecture/code audit and independent review without API-key billing
   - `glm-worker` (`mode: "readonly"`) → UI / API / config surface audit
-- **Degraded Mode (Missing Key / Failed Anthropic Probe)**:
-  - Check `codex_status` and `coding_bridge_status(verify_new: true)` first.
+- **Degraded Mode (Missing Key / Failed Anthropic Probe / OAuth Not Logged In)**:
+  - Check `codex_status` and `coding_bridge_status(verify_new: true)` first (for `grok-oauth`, confirm `grok` is installed and `grok models` succeeds with `XAI_API_KEY` unset; otherwise run `grok login` or `grok login --device-auth`).
   - Skip any unconfigured or failed provider cleanly, report the diagnostic once in the coordinator's opening message, and keep the swarm moving.
