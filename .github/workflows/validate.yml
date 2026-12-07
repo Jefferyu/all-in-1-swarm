@@ -1,0 +1,182 @@
+name: Validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check installer syntax
+        run: bash -n install.sh
+
+      - name: Check bridge syntax
+        run: |
+          node --check plugins/codex-bridge/scripts/codex-mcp-server.mjs
+          node --check plugins/coding-bridge/scripts/coding-mcp-server.mjs
+
+      - name: Validate plugin JSON
+        run: |
+          for plugin in plugins/*/; do
+            python3 -m json.tool "$plugin/plugin.json" >/dev/null
+            python3 -m json.tool "$plugin/mcp_config.json" >/dev/null
+            if [[ -f "$plugin/.mcp.json" ]]; then
+              python3 -m json.tool "$plugin/.mcp.json" >/dev/null
+            fi
+          done
+
+      - name: Smoke test MCP stdio
+        run: |
+          timeout 30s node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import { spawn } from "node:child_process";
+          import { once } from "node:events";
+          import { createInterface } from "node:readline";
+
+          const bridges = [
+            ["codex-bridge", "codex-mcp-server.mjs", ["codex_status", "codex_run", "codex_generate_image"]],
+            ["coding-bridge", "coding-mcp-server.mjs", ["coding_bridge_status", "coding_agent_run", "coding_agent_review"]],
+          ];
+
+          for (const [name, script, expectedTools] of bridges) {
+            const server = spawn(process.execPath, ["plugins/" + name + "/scripts/" + script], {
+              stdio: ["pipe", "pipe", "inherit"],
+            });
+            const closed = once(server, "close");
+            const lines = createInterface({ input: server.stdout })[Symbol.asyncIterator]();
+            const send = (message) => server.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+
+            async function request(id, method, params) {
+              send({ id, method, params });
+              const { value, done } = await lines.next();
+              const context = name + " " + method;
+              assert.ok(!done, context + " closed stdout before replying");
+              const response = JSON.parse(value);
+              assert.equal(response.jsonrpc, "2.0", context);
+              assert.equal(response.id, id, context);
+              assert.ok(!response.error, context + ": " + JSON.stringify(response.error));
+              return response.result;
+            }
+
+            try {
+              const initialized = await request(1, "initialize", {
+                protocolVersion: "2025-03-26",
+                capabilities: {},
+                clientInfo: { name: "validate", version: "1.0.0" },
+              });
+              assert.equal(initialized.protocolVersion, "2025-03-26", name);
+              assert.equal(initialized.serverInfo.name, name);
+              send({ method: "notifications/initialized" });
+              const { tools } = await request(2, "tools/list");
+              const names = tools.map(({ name }) => name);
+              for (const tool of expectedTools) {
+                assert.ok(names.includes(tool), name + " did not list " + tool);
+              }
+            } finally {
+              server.stdin.end();
+            }
+            assert.deepEqual(await closed, [0, null], name);
+          }
+          JS
+
+      - name: Smoke test CLI status
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          from tempfile import TemporaryDirectory
+
+          with TemporaryDirectory() as home:
+              env = dict(os.environ, HOME=home, CODEX_HOME=home,
+                         CODING_BRIDGE_ENV=str(Path(home) / "coding-bridge.env"))
+              for script, key, expected_type in (
+                  ("plugins/codex-bridge/scripts/codex-mcp-server.mjs", "codex_bin", str),
+                  ("plugins/coding-bridge/scripts/coding-mcp-server.mjs", "builtin_providers", list),
+              ):
+                  result = subprocess.run(
+                      ["node", script, "--cli", "status", "--args", '{"verify_new":false}'],
+                      env=env, capture_output=True, text=True, timeout=30,
+                  )
+                  # Status exits 1 when the vendor CLI is missing and still returns JSON.
+                  assert result.returncode in (0, 1), (script, result.returncode, result.stderr)
+                  status = json.loads(result.stdout)
+                  value = status[key]
+                  assert isinstance(value, expected_type) and value, (script, key)
+          PY
+
+      - name: Smoke test piped installer
+        run: |
+          set -o pipefail
+          TEMP_HOME="$(mktemp -d)"
+          trap 'rm -rf "$TEMP_HOME"' EXIT
+          # A branchless clone follows the source HEAD even on a detached PR checkout.
+          cat install.sh | HOME="$TEMP_HOME" XDG_DATA_HOME="$TEMP_HOME/.local/share" \
+            ALL_IN_1_SWARM_DIR= ALL_IN_1_SWARM_REPO="file://$PWD" ALL_IN_1_SWARM_REF=HEAD bash
+
+          config_dir="$TEMP_HOME/.gemini/config"
+          for bridge in codex-bridge coding-bridge; do
+            test -f "$config_dir/plugins/$bridge/plugin.json"
+            test -f "$config_dir/plugins/$bridge/mcp_config.json"
+            test -x "$TEMP_HOME/.local/bin/$bridge"
+          done
+          skill="$config_dir/skills/all-in-1-swarm"
+          test -L "$skill"
+          test -f "$skill/SKILL.md"
+          test "$(readlink "$skill")" = "$TEMP_HOME/.local/share/all-in-1-swarm/skills/all-in-1-swarm"
+
+          python3 - "$TEMP_HOME/.config/coding-bridge.env" <<'PY'
+          import stat
+          import sys
+          from pathlib import Path
+
+          mode = stat.S_IMODE(Path(sys.argv[1]).stat().st_mode)
+          assert mode == 0o600, oct(mode)
+          PY
+
+      - name: Check demo SVG
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          data = Path("assets/demo-swarm.svg").read_bytes()
+          assert len(data) < 50_000, f"SVG is {len(data)} bytes"
+          root = ElementTree.fromstring(data)
+          assert root.tag.rsplit("}", 1)[-1] == "svg", "Expected an SVG root element"
+          assert all(
+              element.tag.rsplit("}", 1)[-1].lower() != "script" for element in root.iter()
+          ), "SVG contains a script element"
+          PY
+          git ls-files --error-unmatch -- assets/demo-swarm.svg >/dev/null
+
+      - name: Check tracked files for personal paths and secrets
+        run: |
+          # Require token characters after a key prefix so dotted examples pass.
+          pattern='[/]Users/|sk-(ant-|proj-|cp-|or-v1-)[[:alnum:]_-]'
+          if git grep -l -E "$pattern" -- .; then
+            echo "Tracked files above contain personal paths or possible credentials." >&2
+            exit 1
+          else
+            status=$?
+            if [[ "$status" -ne 1 ]]; then
+              exit "$status"
+            fi
+          fi

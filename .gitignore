@@ -3,3 +3,5 @@
 !coding-bridge.env.example
 probe-cache.json
 node_modules/
+/promo/
+/scripts/

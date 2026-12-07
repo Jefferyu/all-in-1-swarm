@@ -1,0 +1,416 @@
+<p align="center">
+  <a href="README.md">English</a> · <strong>简体中文</strong>
+</p>
+
+<div align="center">
+  <h1>🐝 all-in-1-swarm</h1>
+  <p><strong>一条斜杠命令，把 Antigravity 原生 <code>/swarm</code> 变成一支多模型工程团队 —— 直接复用你已有的订阅：OpenAI Codex、Claude Max、GLM、MiniMax、DeepSeek、Kimi、通义千问、小米 MiMo、腾讯混元 Hy4、OpenRouter 以及任意自定义 Provider。零 OAuth 中转，零 npm 依赖。</strong></p>
+</div>
+
+<p align="center">
+  <a href="https://github.com/MaxInGaussian/all-in-1-swarm/actions/workflows/validate.yml"><img src="https://github.com/MaxInGaussian/all-in-1-swarm/actions/workflows/validate.yml/badge.svg" alt="CI 状态"></a>
+  <a href="https://github.com/MaxInGaussian/all-in-1-swarm/releases"><img src="https://img.shields.io/github/v/release/MaxInGaussian/all-in-1-swarm?color=blue" alt="最新版本"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT 许可证"></a>
+  <img src="https://img.shields.io/badge/npm%20deps-0-brightgreen" alt="零 npm 依赖">
+  <a href="https://github.com/MaxInGaussian/all-in-1-swarm/stargazers"><img src="https://img.shields.io/github/stars/MaxInGaussian/all-in-1-swarm?style=social" alt="GitHub Stars"></a>
+</p>
+
+<p align="center">
+  <img src="assets/demo-swarm.svg" alt="all-in-1-swarm 分屏多模型协同实时演示" width="900">
+  <br>
+  <em>左侧：<code>/all-in-1-swarm</code> 终端实时流程 · 右侧：<code>agy</code> 指挥官蜂调度并行 Provider 工蜂与跨模型交叉验证</em>
+</p>
+
+---
+
+## ⚡ 30 秒快速开始
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.sh | bash
+```
+
+1. **通过官方 CLI 登录** —— ChatGPT Plus/Pro 执行 `codex login`，Claude Pro/Max 执行 `claude login`；其余模型把 API Key 填进 `~/.config/coding-bridge.env`（`chmod 600`）。
+2. **重启 / 重新加载 Antigravity**，让插件与 `/all-in-1-swarm` 技能被发现。
+3. **召唤蜂群：**
+
+```text
+/all-in-1-swarm 重构鉴权与计费模块，补齐单元测试，并生成一张 1536x1024 的登录页主视觉 assets/login-hero.png
+```
+
+想手动指定分工？直接点名工蜂：
+
+```text
+/all-in-1-swarm Codex 负责后端，Claude 审查安全，GLM 做前端 UI
+```
+
+安装脚本会安装两个桥接插件、写入二进制绝对路径、生成 `~/.local/bin/{codex-bridge,coding-bridge}` CLI 垫片、
+软链接全局技能，并以 `0600` 初始化 `~/.config/coding-bridge.env` —— **绝不覆盖**已有凭据。
+
+### 首次运行你将获得
+
+- **真正异构的团队** —— Codex、Claude、GLM、MiniMax、DeepSeek、Kimi、通义千问、MiMo、Hy4、OpenRouter、原生 Gemini，以及你之后添加的任意自定义网关。
+- **真正的并行** —— 每个编码工蜂都在各自隔离的 `workspace: "share"` 工作副本中编辑，并通过实时 Swarm 消息看板汇报。
+- **对抗式验证** —— 由**另一个模型家族**审查 diff 并运行真实测试套件，通过后才落地。
+- **专业化路由** —— 网页搜索固定走 Antigravity 原生 Google 搜索；位图生成优先交给 Codex `image_gen`。
+- **优雅降级** —— 未配置的后端会被直接跳过，绝不致命。
+
+---
+
+## 为什么不只用原生 `/swarm`？
+
+| 能力 | 原生 `/swarm` | **`all-in-1-swarm`** |
+| :--- | :--- | :--- |
+| **模型多样性** | 仅 Gemini 家族 | **12 个内置外部 Provider + 原生 Gemini + 无限自定义 `<PREFIX>_*`** |
+| **订阅复用** | 只消耗 Antigravity 额度 | 复用已有的 **ChatGPT Plus/Pro、Claude Pro/Max，以及国内 / 国际 Coding Plan** |
+| **认证与官方 CLI 安全** | 不适用 | 直接调用官方本地 `codex` 与 `claude` CLI —— **无第三方 OAuth 反向代理，无 Token 抓取** |
+| **跨模型评审** | 同一模型家族自我评审 | **真正跨家族的对抗式 `@verifier` 修复闭环**，基于真实 diff 与真实测试 |
+| **专业化路由** | 一个模型包打天下 | 网页搜索固定走 **Antigravity 原生 Google 搜索**；位图生成优先走 **Codex `image_gen`** |
+| **子工蜂 MCP 兼容** | 子工蜂内 MCP 被禁用 | **双模式 MCP + `~/.local/bin/{codex-bridge,coding-bridge}` CLI 垫片**，透明绕开子工蜂 MCP 限制 |
+| **运行时体积** | — | **零 npm 依赖** —— 纯 Node.js 标准库，单文件 ESM 桥接 |
+
+原生能力一个不少：实时 Swarm 看板、Graph 回放、`workspace: "share"` 并行隔离、`@monitor` 卡死恢复、
+多轮 `thread_id` 修复闭环。你只是不再被锁死在单一模型家族上。
+
+---
+
+## 🐝 认识蜂群
+
+<p align="center"><img src="assets/banner.png" alt="all-in-1-swarm Q 版多模型蜂群横幅" width="840"></p>
+
+**12 个内置外部 Provider** —— `codex`（ChatGPT OAuth）+ **11 个 `coding-bridge` 内置 Provider** —— 再加上
+原生 Gemini 与 Google 搜索，以及无限量的自定义 `<PREFIX>_*` 端点：
+
+| Provider | 认证方式 | 默认模型 | 擅长 |
+| :--- | :--- | :--- | :--- |
+| `codex` | ChatGPT OAuth | `gpt-6.2-sol` | 深度编码、严格评审、位图生成 |
+| `claude-oauth` | Claude Pro/Max | CLI 默认 | 超长上下文架构与审计 |
+| `anthropic` | API Key | `claude-opus-5-5` | 硬核推理、方案撰写 |
+| `xai` | API Key | `grok-4.7` | 快速迭代、覆盖面广 |
+| `glm` | API Key | `glm-5.4` | 国内 / 国际 Coding Plan 主力 |
+| `minimax` | API Key | `MiniMax-M4` | 并行 UI 与功能赛道 |
+| `deepseek` | API Key | `deepseek-flash` | 低成本快速生成测试 |
+| `kimi` | API Key | `kimi-k3.1-pro` | 超大上下文重构 |
+| `qwen` | API Key | `qwen4-max` | 多语言文档与代码 |
+| `mimo` | API Key | `mimo-v2.6-pro` | Token Plan 高吞吐 |
+| `hy4` | API Key | `hy4` | 腾讯云套餐任务 |
+| `openrouter` | Bearer | `anthropic/claude-sonnet-5.5` | 按需接入任意模型 slug |
+| `gemini` | 原生 | Antigravity 默认 | 搜索、编排、Shell 工蜂 |
+
+所有配置都从 `~/.config/coding-bridge.env` 热加载（改完即生效，无需重启），按凭据指纹做一次缓存式
+`POST <BASE_URL>/v1/messages` 探测验证，然后以 `@<provider>-worker` 工蜂的形式暴露给协调者。
+
+---
+
+## 🇨🇳 国内 Coding Plan / Anthropic 兼容端点速查表
+
+| 厂商 | 国内 Anthropic 兼容端点 | 默认模型 | 环境变量前缀 |
+| :--- | :--- | :--- | :--- |
+| 智谱 GLM | `https://open.bigmodel.cn/api/anthropic` | `glm-5.4` | `GLM_*` |
+| MiniMax | `https://api.minimaxi.com/anthropic` | `MiniMax-M4` | `MINIMAX_*` |
+| DeepSeek | `https://api.deepseek.com/anthropic` | `deepseek-flash` | `DEEPSEEK_*` |
+| Kimi（月之暗面） | `https://api.moonshot.cn/anthropic` | `kimi-k3.1-pro` | `KIMI_*` |
+| 通义千问 Qwen | `https://dashscope.aliyuncs.com/apps/anthropic` | `qwen4-max` | `QWEN_*` |
+| 小米 MiMo | `https://token-plan-cn.xiaomimimo.com/anthropic` | `mimo-v2.6-pro` | `MIMO_*` |
+| 腾讯混元 Hy4 | `https://tokenhub.tencentmaas.com/plan/anthropic` | `hy4` | `HY4_*` |
+
+> ⚠️ **国内 Key 必须配国内端点、国际 Key 必须配国际端点（混用会报 401）。**
+> 智谱、MiniMax、Kimi、通义千问的国内站与国际站是**两套独立账号体系**，Key 不通用；
+> 端点必须与 Key 的签发平台一致。
+
+在国际端点与套餐端点请查阅下方完整的 Provider 参照表。完整注释模板见
+[`coding-bridge.env.example`](coding-bridge.env.example)。
+
+显式分工始终优先于自动路由；不写分工时，协调者会依据能力、上下文规模与当前负载，从已验证的
+Provider 列表中挑选工蜂。更多示例：`把仓库迁移到 ESM 并让第二个模型逐个 diff 复核`、
+`Kimi 重构解析器 + DeepSeek 写特征测试 + Codex 审查安全`、`先调研 OAuth 设备流规范再实现并出主视觉`。
+
+---
+
+<details>
+<summary><strong>全部 12 个内置 Provider、默认模型与国内 / 国际端点</strong></summary>
+
+<br>
+
+| Provider *(别名)* | 认证模式 | 默认模型 | 国际端点 | 国内 / 套餐端点 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`codex`** | ChatGPT OAuth（`codex login`） | `gpt-6.2-sol` | 本地 Codex CLI | — |
+| **`claude-oauth`** *(claude)* | 原生 `claude login` | Claude CLI 默认 *(或 `CLAUDE_OAUTH_MODEL`)* | Anthropic 第一方 | — |
+| **`anthropic`** *(claude-api)* | `api_key`（`--bare`） | `claude-opus-5-5` | `https://api.anthropic.com` | — |
+| **`xai`** *(grok)* | `api_key`（`--bare`） | `grok-4.7` | `https://api.x.ai` | — |
+| **`glm`** *(zai, zhipu)* | `api_key`（`--bare`） | `glm-5.4` | `https://api.z.ai/api/anthropic` | 国内 `https://open.bigmodel.cn/api/anthropic` |
+| **`minimax`** | `api_key`（`--bare`） | `MiniMax-M4` | `https://api.minimax.io/anthropic` | 国内 `https://api.minimaxi.com/anthropic` |
+| **`deepseek`** | `api_key`（`--bare`） | `deepseek-flash` | `https://api.deepseek.com/anthropic` | — |
+| **`kimi`** *(moonshot)* | `api_key`（`--bare`） | `kimi-k3.1-pro` | `https://api.moonshot.ai/anthropic` | 国内 `https://api.moonshot.cn/anthropic` |
+| **`qwen`** *(dashscope)* | `api_key`（`--bare`） | `qwen4-max` | `https://dashscope-intl.aliyuncs.com/apps/anthropic` | 国内 `https://dashscope.aliyuncs.com/apps/anthropic` |
+| **`mimo`** *(xiaomi)* | `api_key`（`--bare`） | `mimo-v2.6-pro` | `https://api.xiaomimimo.com/anthropic` | 套餐 `https://token-plan-{cn,sgp,ams}.xiaomimimo.com/anthropic` |
+| **`hy4`** *(hunyuan, tencent)* | `api_key`（`--bare`） | `hy4` | `https://tokenhub.tencentmaas.com/plan/anthropic` | — |
+| **`openrouter`** *(or)* | `bearer` | `anthropic/claude-sonnet-5.5` | `https://openrouter.ai/api` | — |
+
+**说明**
+
+- **`claude-oauth`**：只要 `claude auth status` 返回 `loggedIn: true` 就会自动启用，可与 `anthropic`（API Key）Provider 在同一支蜂群中共存。如需退出，设置 `CLAUDE_OAUTH_ENABLED=false`。
+- **区域账号**：智谱 / Z.ai、MiniMax、月之暗面 / Kimi、阿里云 / 通义千问的国内站与国际站使用彼此独立的 Key，`*_BASE_URL` 必须与 Key 的签发平台一致，否则返回 `401`。
+- **`openrouter`**：使用 `bearer` 模式（`Authorization: Bearer`，`ANTHROPIC_API_KEY=""`）。可通过 `OPENROUTER_MODEL` 传入任意 OpenRouter slug，例如 `x-ai/grok-4.7`、`deepseek/deepseek-v4.1-flash`。**不要**在 `https://openrouter.ai/api` 后面追加 `/v1`。
+- 所有 API 类 `*_BASE_URL` 必须实现 Anthropic Messages API（`POST <BASE_URL>/v1/messages`），**不能**是 OpenAI 的 `/v1` Chat 端点。
+- 完整注释模板见 [`coding-bridge.env.example`](coding-bridge.env.example)。
+
+</details>
+
+<details>
+<summary><strong>添加任意自定义 <code>&lt;PREFIX&gt;_*</code> Provider（零代码改动）</strong></summary>
+
+<br>
+
+在 `~/.config/coding-bridge.env` 末尾追加一段大写前缀配置，下一次工具调用即被识别 —— **无需重启、
+无需改代码** —— 并自动成为 `@<prefix>-worker` 工蜂：
+
+```dotenv
+CORP_GW_BASE_URL=https://llm-gateway.internal.example.com/anthropic
+CORP_GW_API_KEY=sk-your-key
+CORP_GW_MODEL=my-internal-coder
+CORP_GW_MODEL_EFFORT=high
+CORP_GW_AUTH_MODE=api_key
+CORP_GW_ROLE=Internal codebase auditing and compliance verification
+```
+
+| 后缀 | 必填 | 说明 |
+| :--- | :---: | :--- |
+| `<PREFIX>_BASE_URL` | 是 | Anthropic 兼容基础地址（服务端会追加 `/v1/messages`）。 |
+| `<PREFIX>_API_KEY` | 是 | 通过 `x-api-key`（`api_key`）或 `Authorization: Bearer`（`bearer`）发送。 |
+| `<PREFIX>_MODEL` | 是 | 映射到 Claude Code 内部所有模型槽位的模型 ID。 |
+| `<PREFIX>_MODEL_EFFORT` | 否 | `low`、`medium`、`high`、`xhigh`、`max`（也接受 `<PREFIX>_EFFORT`）；单次调用的 `effort` 优先级更高。 |
+| `<PREFIX>_AUTH_MODE` | 否 | `api_key`（默认，`claude --bare` + `x-api-key`）或 `bearer`。 |
+| `<PREFIX>_ROLE` | 否 | 供协调者做自动任务路由的专长提示。 |
+
+**首次运行的 `/v1/messages` 缓存探测。** 启动时 `/all-in-1-swarm` 会调用
+`coding_bridge_status(verify_new: true)`：
+
+1. 每个新增或变更的 Provider —— 以 `base_url | model | api_key` 的 SHA-256 指纹为键 —— 只探测**一次**，发送 16 token 的 `POST <BASE_URL>/v1/messages`（`x-api-key` + `anthropic-version: 2023-06-01`）。
+2. 只有返回 HTTP `200` 且响应体是合法 Anthropic Messages 结构（`type: "message"` 或 `content` 数组）的 Provider 才会进入 `ready_providers`。OpenAI 风格的 `choices` 响应、`401`、错误模型 ID 都会立刻失败并给出可操作的诊断信息。
+3. 已验证的指纹会缓存到 `~/.gemini/antigravity/plugin_data/coding-bridge/probe-cache.json`（`0600`），后续运行零探测延迟。传入 `force_verify: true` 可重新测试。
+
+</details>
+
+<details>
+<summary><strong>架构、双模式 MCP + CLI 执行与安全</strong></summary>
+
+<br>
+
+```text
+用户：/all-in-1-swarm <任务>
+  │
+  ▼
+Antigravity 原生 Swarm 协调者（当前会话主模型）
+  ├── 共享消息看板 + Overview 面板 + @monitor 卡死恢复
+  │
+  ├── @codex-worker / @codex-assets        [Shell 工蜂 | workspace: "share"]
+  │     └── codex-bridge  （Node.js 标准库，0 npm 依赖）
+  │           └── 本地 Codex CLI：exec / resume / review / 内置 image_gen
+  │                 └── 官方 ChatGPT OAuth（`codex login`）
+  │
+  ├── @glm-worker / @minimax-worker / @<custom>-worker   [Shell 工蜂 | workspace: "share"]
+  │     └── coding-bridge  （Node.js 标准库，0 npm 依赖）
+  │           └── 隔离的 `claude --bare -p` 子进程（逐进程环境变量注入）
+  │                 └── 任意 Anthropic Messages API 端点（`POST <BASE_URL>/v1/messages`）
+  │
+  ├── @web-researcher   [原生 Antigravity | workspace: "inherit"]
+  │     └── 原生 Google 搜索 + 浏览器 → 结论发布到看板（`#seq`）
+  │
+  └── @verifier   [跨模型只读 diff 审计 + 真实测试套件]
+```
+
+**能力路由默认值**
+
+| 能力 | 默认引擎 | 原因 |
+| :--- | :--- | :--- |
+| **网页搜索与实时文档** | Antigravity 原生 `@web-researcher` | 搜索质量最佳，结论经看板只共享一次；`coding-bridge` 默认禁用 `WebSearch`/`WebFetch`，让外部工蜂专注本地代码。 |
+| **位图生成 / 编辑** | Codex `codex_generate_image` | 基于 ChatGPT OAuth 的原生 `image_gen` —— 无需 `OPENAI_API_KEY`，支持真实透明通道、最高 4K、通过 `thread_id` 迭代修改。 |
+| **并行编码、长上下文与交叉评审** | Codex + GLM + MiniMax + 自定义 `<PREFIX>_*` | 隔离的 `workspace: "share"` 编辑 + 跨模型 `@verifier` 审计。 |
+
+**双模式 MCP + CLI。** Antigravity 在 Swarm 子工蜂会话内会限制 MCP 服务器访问。因此两个桥接既以
+**stdio MCP 服务器**形式运行（普通对话与协调者使用），也以**本地 CLI 可执行文件**形式运行 ——
+`~/.local/bin/codex-bridge` 与 `~/.local/bin/coding-bridge`，由 `install.sh` 安装。每个工蜂都能以
+真正的并行度独立驱动外部模型，且不会向用户暴露任何 MCP 权限错误。
+
+**`claude --bare -p` 隔离。** API 类 Provider 一律在 `--bare` 下运行，它会忽略你的系统钥匙串、
+Claude OAuth 会话、全局 Hook、插件、LSP、自动记忆与 `CLAUDE.md`。逐子进程注入的环境变量包括
+`ANTHROPIC_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_MODEL`、
+`ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL`、`CLAUDE_CODE_SUBAGENT_MODEL`、
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`，同时删除 `ANTHROPIC_AUTH_TOKEN`、
+`CLAUDE_CODE_OAUTH_TOKEN` 以及 Bedrock / Vertex / Foundry 相关变量。你的个人 Claude Code 账号
+不会被污染。
+
+**权限模式与蜂群角色映射**
+
+| `mode` | Claude CLI 参数 | 适用角色 |
+| :--- | :--- | :--- |
+| `"edit"` *(默认)* | `--permission-mode bypassPermissions --allow-dangerously-skip-permissions` | 在隔离 `workspace: "share"` 副本内工作的编码工蜂 |
+| `"accept-edits"` | `--permission-mode acceptEdits --permission-prompts none` | 仅允许文件编辑，禁止执行 Shell |
+| `"readonly"` | `--permission-mode dontAsk --allowedTools Read Grep Glob "Bash(git status*)" "Bash(git diff*)" "Bash(git show*)" "Bash(git log*)" --disallowedTools Edit Write NotebookEdit` | 只读调查员与 `@verifier` |
+
+**安全。** 不做 Token 抓取，也不用第三方 OAuth 反向代理：`codex-bridge` 直接调用官方本地 Codex
+CLI，`claude-oauth` 直接使用官方 `claude login` 会话。凭据只存在于
+`~/.config/coding-bridge.env`（`0600`）与逐子进程环境变量中。威胁模型与披露流程见
+[SECURITY.md](SECURITY.md)。
+
+</details>
+
+<details>
+<summary><strong>手动克隆安装、验证与故障排查</strong></summary>
+
+<br>
+
+**前置条件**
+
+1. **Google Antigravity**（应用或支持 `/swarm` 的 `agy` CLI）
+2. **Node.js `>= 20`** —— `node --version`
+3. **OpenAI Codex CLI** —— `npm install -g @openai/codex && codex --version`
+4. **Claude Code CLI** —— `npm install -g @anthropic-ai/claude-code && claude --version`
+
+> 两个桥接彼此独立。只有 Codex CLI 也能让 `codex-bridge` 独立工作；只有 Claude Code CLI 加
+> Anthropic 兼容 Key 也能让 `coding-bridge` 独立工作。后端未配置时 `/all-in-1-swarm` 会优雅降级。
+
+**克隆并安装**
+
+```bash
+git clone https://github.com/MaxInGaussian/all-in-1-swarm.git
+cd all-in-1-swarm
+./install.sh
+```
+
+`install.sh` 会把两个插件复制到 `~/.gemini/config/plugins/`，把 `node` / `codex` / `claude` 的
+绝对路径写入已安装的 `mcp_config.json`，生成 `~/.local/bin` CLI 垫片，把
+`skills/all-in-1-swarm` 软链接到 `~/.gemini/config/skills/`，以 `0600` 初始化
+`~/.config/coding-bridge.env`（不覆盖已有 Key），并在存在 `agy` 时执行
+`agy plugin validate --strict` 校验。
+
+**手动复制 / 软链接**
+
+```bash
+mkdir -p ~/.gemini/config/plugins ~/.gemini/config/skills ~/.config ~/.local/bin
+cp -R plugins/codex-bridge   ~/.gemini/config/plugins/codex-bridge
+cp -R plugins/coding-bridge  ~/.gemini/config/plugins/coding-bridge
+chmod +x ~/.gemini/config/plugins/codex-bridge/scripts/codex-mcp-server.mjs
+chmod +x ~/.gemini/config/plugins/coding-bridge/scripts/coding-mcp-server.mjs
+ln -sfn "$(pwd)/skills/all-in-1-swarm" ~/.gemini/config/skills/all-in-1-swarm
+cp coding-bridge.env.example ~/.config/coding-bridge.env
+chmod 600 ~/.config/coding-bridge.env
+```
+
+*在 macOS GUI 应用中，若 `/opt/homebrew/bin` 不在默认 launchd `PATH` 上，请把已安装
+`mcp_config.json` 中的 `"command": "node"` 替换为 `which node` 的结果。*
+
+**验证**
+
+```bash
+# 严格插件校验
+agy plugin validate --strict ~/.gemini/config/plugins/codex-bridge
+agy plugin validate --strict ~/.gemini/config/plugins/coding-bridge
+
+# 直连 stdio JSON-RPC 冒烟测试
+printf '%s\n%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"coding_bridge_status","arguments":{"verify_new":true}}}' \
+  | node ~/.gemini/config/plugins/coding-bridge/scripts/coding-mcp-server.mjs
+```
+
+随后在新的 Antigravity 对话中运行：
+
+```text
+调用 codex_status 与 coding_bridge_status(verify_new=true)，汇总所有就绪模型、默认 effort 与工蜂名称。
+```
+
+**故障排查**
+
+- **保护密钥** —— 切勿提交 `~/.config/coding-bridge.env`，保持 `0600` 权限。
+- **速率限制** —— 每个外部 Provider 并发工蜂数建议控制在 2–4。
+- **工具 schema 未更新** —— 重启 MCP 服务器（**Customizations → Installed → MCP Servers → Restart**）或重新开关插件以刷新 `tools/list`。
+- **探测返回 200 却失败** —— 多半填成了 OpenAI 兼容地址（`.../v1`）。请换成该厂商的 Anthropic Messages 端点（`.../anthropic`），再执行 `coding_bridge_status(verify_new: true)`。
+- **国内 / 国际 Provider 报 `401`** —— 区域 Key 与端点必须匹配。
+- **macOS GUI 报 `ENOENT`（`node` / `codex` / `claude`）** —— 在正常 Shell 中重新执行 `./install.sh`，以便写入绝对路径。
+- **图片任务派错工蜂** —— 直接说明：`让 codex 生成主视觉图`。
+
+**卸载**
+
+```bash
+rm -rf ~/.gemini/config/plugins/codex-bridge ~/.gemini/config/plugins/coding-bridge
+rm -f  ~/.gemini/config/skills/all-in-1-swarm
+rm -f  ~/.local/bin/codex-bridge ~/.local/bin/coding-bridge
+# 可选：rm -f ~/.config/coding-bridge.env
+# 可选：rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge
+```
+
+</details>
+
+<details>
+<summary><strong>仓库结构与开发者指南</strong></summary>
+
+<br>
+
+```text
+all-in-1-swarm/
+├── README.md                                        # 英文文档
+├── README.zh-CN.md                                  # 简体中文文档
+├── SECURITY.md                                      # 威胁模型与披露策略
+├── CONTRIBUTING.md                                  # 贡献与校验指南
+├── LICENSE                                          # MIT
+├── install.sh                                       # macOS / Linux 通用安装脚本
+├── coding-bridge.env.example                        # 内置 + 自定义 <PREFIX>_* 模板
+├── assets/
+│   ├── demo-swarm.svg                               # 分屏动态演示
+│   ├── banner.png                                   # Q 版蜂群横幅
+│   └── social-preview.png                           # Open Graph 分享卡片
+├── .github/
+│   ├── workflows/validate.yml                       # CI：插件与配置校验
+│   ├── ISSUE_TEMPLATE/                              # Bug / 功能 / Provider 模板
+│   └── PULL_REQUEST_TEMPLATE.md
+├── skills/
+│   └── all-in-1-swarm/
+│       ├── SKILL.md                                 # 开箱即用的 /all-in-1-swarm 协调技能
+│       └── references/routing-and-briefs.md         # 可直接复制的工蜂任务书与路由启发式
+└── plugins/
+    ├── codex-bridge/                                # OpenAI Codex OAuth MCP + CLI 插件
+    │   ├── plugin.json
+    │   ├── mcp_config.json
+    │   ├── assets/logo.svg
+    │   ├── scripts/codex-mcp-server.mjs             # 零依赖 stdio MCP + CLI 服务器
+    │   └── skills/codex-swarm/SKILL.md
+    └── coding-bridge/                               # Anthropic 兼容多模型 MCP + CLI 插件
+        ├── plugin.json
+        ├── mcp_config.json
+        ├── assets/logo.svg
+        ├── scripts/coding-mcp-server.mjs            # 零依赖 stdio MCP + CLI 服务器
+        └── skills/coding-swarm/SKILL.md
+```
+
+**插件布局要点。** `mcp_config.json` 注册一个 stdio MCP 服务器，命名空间为
+`<plugin-name>_<server-key>`。可用变量：`${PLUGIN_ROOT}`（插件绝对路径）与 `${PLUGIN_DATA}`
+（`~/.gemini/antigravity/plugin_data/<plugin-name>`，适合存放 `probe-cache.json`）。建议把
+`timeoutSeconds` 设为 `600`，避免长任务过早超时。
+
+**零依赖 stdio MCP 范式。** 在 `stdin`/`stdout` 上使用按行分隔的 JSON-RPC 2.0；所有诊断信息写到
+`stderr`。实现 `initialize`（回显客户端 `protocolVersion`）、`ping`、`tools/list`、`tools/call`；
+绝不回复通知（不带 `id` 的消息）。跟踪在途异步调用，仅当空闲时才在 `rl.on("close")` 时退出。每个
+子进程都要做 `SIGTERM` → 5 秒宽限 → `SIGKILL` 的守护。
+
+**编写你自己的桥接。** 参照 `plugins/coding-bridge/`：一个清单文件、一个 `mcp_config.json`、一个
+在明暗主题下都清晰的 128×128 `logo.svg`、一个可执行（`0755`）单文件 ESM 服务器，以及一份渐进式
+披露的 `SKILL.md`。随后用 `agy plugin validate --strict` 与上面的 stdio 冒烟测试验证。
+
+</details>
+
+---
+
+## 贡献
+
+欢迎贡献！请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 了解贡献准则、本地校验步骤与插件蓝图。
+
+## 安全
+
+请私下报告安全问题，并查阅 [SECURITY.md](SECURITY.md) 中的威胁模型。除你显式配置的 Provider
+端点外，凭据不会离开你的机器。
+
+## 许可证
+
+[MIT](LICENSE) © MaxInGaussian
