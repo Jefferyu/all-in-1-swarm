@@ -384,6 +384,10 @@ Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for guideli
 
 Report vulnerabilities privately and review the threat model in [SECURITY.md](SECURITY.md). Credentials never leave your machine except to the provider endpoints you configure.
 
+## Community & Acknowledgements
+
+- [LINUX DO](https://linux.do/) — Thanks to the LINUX DO developer community for the open-source spirit, technical discussions, and feedback.
+
 ## License
 
 [MIT](LICENSE) © MaxInGaussian

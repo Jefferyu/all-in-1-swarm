@@ -425,6 +425,10 @@ all-in-1-swarm/
 请私下报告安全问题，并查阅 [SECURITY.md](SECURITY.md) 中的威胁模型。除你显式配置的 Provider
 端点外，凭据不会离开你的机器。
 
+## 社区友链与致谢
+
+- [LINUX DO](https://linux.do/) —— 感谢 LINUX DO 社区的开源分享精神与技术交流氛围。
+
 ## 许可证
 
 [MIT](LICENSE) © MaxInGaussian
