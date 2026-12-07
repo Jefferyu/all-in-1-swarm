@@ -84,7 +84,7 @@ curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/i
 | :--- | :--- | :--- | :--- |
 | `codex` | ChatGPT OAuth | `gpt-6.2-sol` | 深度编码、严格评审、位图生成 |
 | `claude-oauth` | Claude Pro/Max | CLI 默认 | 超长上下文架构与审计 |
-| `grok-oauth` | xAI / SuperGrok OAuth（`grok login`） | `grok-4.6` | 架构、编码与调试，推理快 —— 不走 API Key 计费 |
+| `grok-oauth` | xAI / SuperGrok OAuth（`grok login`） | CLI 默认 *（或 `GROK_OAUTH_MODEL`）* | 架构、编码与调试，推理快 —— 不走 API Key 计费 |
 | `anthropic` | API Key | `claude-opus-5-5` | 硬核推理、方案撰写 |
 | `xai` | API Key（`XAI_API_KEY`，按量付费） | `grok-4.7` | 快速迭代、覆盖面广 |
 | `glm` | API Key | `glm-5.4` | 国内 / 国际 Coding Plan 主力 |
@@ -137,7 +137,7 @@ Provider 列表中挑选工蜂。更多示例：`把仓库迁移到 ESM 并让�
 | :--- | :--- | :--- | :--- | :--- |
 | **`codex`** | ChatGPT OAuth（`codex login`） | `gpt-6.2-sol` | 本地 Codex CLI | — |
 | **`claude-oauth`** *(claude)* | 原生 `claude login` | Claude CLI 默认 *(或 `CLAUDE_OAUTH_MODEL`)* | Anthropic 第一方 | — |
-| **`grok-oauth`** *(grok-build, xai-oauth)* | 原生 `grok login`（xAI / SuperGrok 订阅） | `grok-4.6` *（通过 `GROK_OAUTH_MODEL`；未设置则用 `grok` CLI 默认）* | 本地 `grok`（`grok-build`）CLI | — |
+| **`grok-oauth`** *(grok-build, xai-oauth)* | 原生 `grok login`（xAI / SuperGrok 订阅） | `grok` CLI 默认 *（或 `GROK_OAUTH_MODEL`）* | 本地 `grok`（`grok-build`）CLI | — |
 | **`anthropic`** *(claude-api)* | `api_key`（`--bare`） | `claude-opus-5-5` | `https://api.anthropic.com` | — |
 | **`xai`** *(grok)* | `api_key`（`--bare`，`XAI_API_KEY` 按量付费） | `grok-4.7` | `https://api.x.ai` | — |
 | **`glm`** *(zai, zhipu)* | `api_key`（`--bare`） | `glm-5.4` | `https://api.z.ai/api/anthropic` | 国内 `https://open.bigmodel.cn/api/anthropic` |

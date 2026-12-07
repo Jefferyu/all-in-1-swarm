@@ -87,7 +87,7 @@ providers** — plus native Gemini & Google Search, plus unlimited custom `<PREF
 | :--- | :--- | :--- | :--- |
 | `codex` | ChatGPT OAuth | `gpt-6.2-sol` | Deep coding, strict review, raster images |
 | `claude-oauth` | Claude Pro/Max | CLI default | Long-context architecture & audits |
-| `grok-oauth` | xAI/SuperGrok OAuth (`grok login`) | `grok-4.6` | Architecture, code & debug with fast reasoning — no API-key billing |
+| `grok-oauth` | xAI/SuperGrok OAuth (`grok login`) | CLI default *(or `GROK_OAUTH_MODEL`)* | Architecture, code & debug with fast reasoning — no API-key billing |
 | `anthropic` | API key | `claude-opus-5-5` | Hard reasoning, spec writing |
 | `xai` | API key (`XAI_API_KEY`, pay-as-you-go) | `grok-4.7` | Fast iteration, broad coverage |
 | `glm` | API key | `glm-5.4` | CN/Global coding-plan workhorse |
@@ -135,7 +135,7 @@ bees from the verified provider list based on capability, context size, and curr
 | :--- | :--- | :--- | :--- | :--- |
 | **`codex`** | ChatGPT OAuth (`codex login`) | `gpt-6.2-sol` | Local Codex CLI | — |
 | **`claude-oauth`** *(claude)* | Native `claude login` | Claude CLI default *(or `CLAUDE_OAUTH_MODEL`)* | First-party Anthropic | — |
-| **`grok-oauth`** *(grok-build, xai-oauth)* | Native `grok login` (xAI/SuperGrok subscription) | `grok-4.6` *(via `GROK_OAUTH_MODEL`; otherwise `grok` CLI default)* | Local `grok` (`grok-build`) CLI | — |
+| **`grok-oauth`** *(grok-build, xai-oauth)* | Native `grok login` (xAI/SuperGrok subscription) | `grok` CLI default *(or `GROK_OAUTH_MODEL`)* | Local `grok` (`grok-build`) CLI | — |
 | **`anthropic`** *(claude-api)* | `api_key` (`--bare`) | `claude-opus-5-5` | `https://api.anthropic.com` | — |
 | **`xai`** *(grok)* | `api_key` (`--bare`, `XAI_API_KEY` pay-as-you-go) | `grok-4.7` | `https://api.x.ai` | — |
 | **`glm`** *(zai, zhipu)* | `api_key` (`--bare`) | `glm-5.4` | `https://api.z.ai/api/anthropic` | CN `https://open.bigmodel.cn/api/anthropic` |
