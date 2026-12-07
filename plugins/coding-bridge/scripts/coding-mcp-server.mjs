@@ -711,7 +711,10 @@ function resolveGrokBin() {
     join(homedir(), ".local", "bin", "grok"),
     ...buildBasePathEnv().split(":").map((dir) => join(dir || ".", "grok"))];
   return candidates.find((candidate) => {
-    try { accessSync(candidate, constants.X_OK); return true; } catch { return false; }
+    try {
+      accessSync(candidate, constants.X_OK);
+      return !statSync(candidate).isDirectory();
+    } catch { return false; }
   }) || null;
 }
 
@@ -719,6 +722,8 @@ function buildGrokEnv() {
   const env = { ...process.env, PATH: buildBasePathEnv(), NO_COLOR: "1" };
   delete env.XAI_API_KEY;
   delete env.GROK_API_KEY;
+  delete env.XAI_BASE_URL;
+  delete env.GROK_BASE_URL;
   return env;
 }
 
@@ -1052,7 +1057,17 @@ async function runGrok({ cfg, cwd, prompt, model, effort, mode, timeoutSec, sess
     exit_code: proc.exitCode, timed_out: proc.timedOut,
     final_message: truncateText(typeof parsed?.text === "string" ? parsed.text.trim() : ""),
   };
-  if (!ok) payload.errors = [parsed?.message, proc.stderr.trim(), !parsed ? "Invalid or empty Grok JSON output" : null].filter(Boolean).map((v) => truncateText(String(v), 4000));
+  if (!ok) {
+    payload.errors = [parsed?.message, proc.stderr.trim()]
+      .filter(Boolean).map((v) => truncateText(String(v), 4000));
+    if (payload.errors.length === 0) {
+      const reason = typeof parsed?.text === "string"
+        ? `Grok process failed (exit code ${proc.exitCode}${proc.timedOut ? ", timed out" : ""})`
+        : `Unexpected Grok JSON output (exit code ${proc.exitCode})`;
+      const output = proc.stdout.trim();
+      payload.errors.push(output ? `${reason}: ${truncateText(output, 4000)}` : reason);
+    }
+  }
   return { isError: !ok, text: JSON.stringify(payload, null, 2) };
 }
 
@@ -1407,8 +1422,13 @@ async function collectGrokReviewDiff(cwd, target, input) {
       ? await git(["diff", ...diffFlags, `${sha}...HEAD`, "--"])
       : await git(["show", "--format=fuller", ...diffFlags, sha, "--"]);
   }
-  if (diff.length > 1000000) throw new Error("Grok review diff exceeds 1,000,000 characters; narrow the review scope.");
-  return diff;
+  // Limit bytes, not characters: the diff is passed as a single argv entry.
+  const maxBytes = 80000;
+  const bytes = Buffer.from(diff, "utf8");
+  if (bytes.length <= maxBytes) return diff;
+  const notice = "\n[Git output truncated; narrow the review scope to inspect the omitted changes.]\n";
+  const prefix = new TextDecoder().decode(bytes.subarray(0, maxBytes - Buffer.byteLength(notice)), { stream: true });
+  return prefix + notice;
 }
 
 async function handleAgentReview(input) {
@@ -1453,6 +1473,10 @@ async function handleAgentReview(input) {
     .join("\n");
 
   if (cfg.provider === "grok-oauth") {
+    // Leave room for the capped diff and wrapper under Linux's per-argument limit.
+    if (Buffer.byteLength(reviewPrompt, "utf8") > 16000) {
+      throw new Error("Grok review instructions exceed 16,000 bytes; shorten the review prompt.");
+    }
     const diff = await collectGrokReviewDiff(cwd, target, input);
     const prompt = `${reviewPrompt}\n\nTerminal access is disabled. Review the supplied Git output below; do not attempt Git commands.\n\n${diff}`;
     return runGrok({ cfg, cwd, prompt, model, effort, mode: "readonly", timeoutSec });
