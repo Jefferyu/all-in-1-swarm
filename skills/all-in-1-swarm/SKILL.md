@@ -3,15 +3,17 @@ name: all-in-1-swarm
 description: >-
   Drop-in multi-model replacement for /swarm that orchestrates a native
   Antigravity Swarm coordinator together with OpenAI Codex (ChatGPT OAuth),
-  Anthropic Claude (native `claude login` OAuth & API), xAI Grok, GLM-5.4,
-  MiniMax-M4, DeepSeek, Kimi, Qwen, OpenRouter, and any custom `<PREFIX>_*`
-  Anthropic-compatible provider, keeping Web Search on native Antigravity
-  (Google Search) and prioritizing codex_generate_image for raster images.
+  Anthropic Claude (native `claude login` OAuth & API), xAI Grok (native
+  `grok login` OAuth via the official `grok` CLI, plus the `xai` API),
+  GLM-5.4, MiniMax-M4, DeepSeek, Kimi, Qwen, OpenRouter, and any custom
+  `<PREFIX>_*` Anthropic-compatible provider, keeping Web Search on native
+  Antigravity (Google Search) and prioritizing codex_generate_image for
+  raster images.
 ---
 
 # All-in-1 Multi-Model Swarm (`/all-in-1-swarm`)
 
-When this skill is invoked, **you MUST act as the native Swarm Coordinator** and use the `swarm` tool to run a full multi-agent swarm—serving as a drop-in replacement for `/swarm` that automatically coordinates all ready external model engines (`codex-worker`, `claude-oauth-worker`, `anthropic-worker`, `xai-worker`, `glm-worker`, `minimax-worker`, `deepseek-worker`, `kimi-worker`, `qwen-worker`, `openrouter-worker`, and any custom `<prefix>-worker`) alongside Antigravity's native Gemini & Google Search capabilities.
+When this skill is invoked, **you MUST act as the native Swarm Coordinator** and use the `swarm` tool to run a full multi-agent swarm—serving as a drop-in replacement for `/swarm` that automatically coordinates all ready external model engines (`codex-worker`, `claude-oauth-worker`, `grok-oauth-worker`, `anthropic-worker`, `xai-worker`, `glm-worker`, `minimax-worker`, `deepseek-worker`, `kimi-worker`, `qwen-worker`, `mimo-worker`, `hy4-worker`, `openrouter-worker`, and any custom `<prefix>-worker`) alongside Antigravity's native Gemini & Google Search capabilities.
 
 > **Explicit `swarm` tool authorization:** This skill explicitly instructs you to call the `swarm` tool (`title`, `models`, `add`, `status`, `model`, `kill`) to create and manage a native swarm session for the user's request.
 
@@ -24,13 +26,13 @@ Before adding workers, do these in parallel:
 2. **Discover & verify external model bridges** in parallel:
    - Call `codex_status` on MCP server `codex-bridge_codex`
    - Call `coding_bridge_status(verify_new: true)` on MCP server `coding-bridge_models`
-     - Checks native Claude OAuth (`claude auth status` → `claude-oauth`), all built-in API providers (`anthropic`, `xai`, `glm`, `minimax`, `deepseek`, `kimi`, `qwen`, `openrouter`), and **any custom `<PREFIX>_*`** entries in `~/.config/coding-bridge.env`.
+     - Checks native Claude OAuth (`claude auth status` → `claude-oauth`), native Grok OAuth (`grok models` with `XAI_API_KEY` unset → `grok-oauth`, exposed as `grok-oauth-worker`), all built-in API providers (`anthropic`, `xai`, `glm`, `minimax`, `deepseek`, `kimi`, `qwen`, `mimo`, `hy4`, `openrouter`), and **any custom `<PREFIX>_*`** entries in `~/.config/coding-bridge.env`.
      - On the first run after any API provider is added/changed, automatically performs a fast 16-token **Anthropic `/v1/messages` handshake test** (using `x-api-key` or `Authorization: Bearer` per `auth_mode`) and caches verified providers.
-     - Inspect `ready_providers`, `custom_providers_discovered`, and each provider's `anthropic_check`, `default_model`, `default_effort`, `role_hint`, and `suggested_worker_name`.
+     - Inspect `ready_providers`, `custom_providers_discovered`, and each provider's `anthropic_check`, `oauth_status`, `default_model`, `default_effort`, `role_hint`, and `suggested_worker_name`.
 3. **Inspect available Antigravity worker models** with `swarm(action="models")` if you need the exact model name for lightweight shell workers (prefer **`Gemini 4 Hydrogen`** for workers that delegate to MCP bridges).
 4. **Name the swarm** with `swarm(action="title", title="<short clear title>")`.
 
-**Graceful degradation:** If any configured provider fails its Anthropic `/v1/messages` check or is missing required fields, briefly report the exact diagnostic to the user once and exclude it—never spawn a broken worker or stall the swarm.
+**Graceful degradation:** If any configured provider fails its Anthropic `/v1/messages` check or OAuth status check (`claude auth status`, `grok models` — e.g. `grok` not installed or `grok login` not completed), or is missing required fields, briefly report the exact diagnostic to the user once and exclude it—never spawn a broken worker or stall the swarm.
 
 ---
 
@@ -44,7 +46,8 @@ Before adding workers, do these in parallel:
 | :--- | :--- | :--- | :--- |
 | `codex-worker` | `codex-bridge_codex` (`codex_run` / `codex_reply` / `codex_review`) | `~/.codex/config.toml` default (e.g. `gpt-6.2-sol` `high`) | Core backend/systems logic, hard debugging, adversarial review, and **all raster image generation (`codex_generate_image`)** |
 | `claude-oauth-worker` / `anthropic-worker` | `coding-bridge_models` (`provider: "claude-oauth"` via `claude login` or `"anthropic"` via API) | Claude Code default / `claude-opus-5-5` | Frontier architecture, subtle refactors, security/edge-case audits, high-trust cross-model review |
-| `xai-worker` | `coding-bridge_models` (`provider: "xai"`) | `grok-4.7` | High-intelligence reasoning, complex systems logic, cross-model verification |
+| `grok-oauth-worker` | `coding-bridge_models` (`provider: "grok-oauth"`, aliases `grok-build` / `xai-oauth`, via the official `grok` CLI + `grok login`) | `grok-4.6` (`GROK_OAUTH_MODEL`; otherwise `grok` CLI default) | Architecture, code & debugging with fast reasoning, independent cross-model review — subscription OAuth, **no API-key billing** when authenticated. Distinct from `xai-worker` (`XAI_API_KEY` pay-as-you-go). |
+| `xai-worker` | `coding-bridge_models` (`provider: "xai"`, API key `XAI_API_KEY`) | `grok-4.7` | High-intelligence reasoning, complex systems logic, cross-model verification |
 | `glm-worker` | `coding-bridge_models` (`provider: "glm"`) | `glm-5.4` | General feature implementation, frontend/UI/Canvas/game code, multimodal coding |
 | `minimax-worker` | `coding-bridge_models` (`provider: "minimax"`) | `MiniMax-M4` | 1M-context repo-wide tracing, cross-module refactors, large-codebase audits, spec/test alignment |
 | `deepseek-worker` | `coding-bridge_models` (`provider: "deepseek"`) | `deepseek-flash` | High-throughput coding, algorithms, backend utilities, fast parallel implementation tracks |
@@ -74,7 +77,7 @@ Whenever **any** part of the user's task needs raster image generation or editin
 
 ### B. Mandatory Web Search Priority (Native Antigravity Only — Never External Providers)
 Google Search via Antigravity's native `search_web` (and `browser` subagent when interactive pages are needed) is the strongest search backend. Therefore:
-1. **NEVER delegate web search to `codex-worker`, `glm-worker`, `minimax-worker`, or custom `coding-bridge` providers** (`coding-bridge` also disables `WebSearch`/`WebFetch` by default).
+1. **NEVER delegate web search to `codex-worker`, `claude-oauth-worker`, `grok-oauth-worker`, `glm-worker`, `minimax-worker`, or custom `coding-bridge` providers** (`coding-bridge` also disables `WebSearch`/`WebFetch` by default for Claude-backed providers and passes `--disable-web-search` to the `grok` CLI by default in every mode — always in `readonly`/`review` — so web search stays on native Antigravity).
 2. Whenever a task requires web search, live API docs, latest package versions, or external fact-checking:
    - Spawn a native Antigravity **`web-researcher`** worker (`workspace: "inherit"`, using native `search_web` / `browser`) — or, for a single quick lookup before spawning, let `@web-researcher` run first and post findings to the board.
    - Have `@web-researcher` post concise, structured findings (exact API signatures, versions, snippets, and source URLs) to the **Swarm message board**, `@mention`ing the coding workers that need them (or `@all` if shared across tracks).
@@ -91,9 +94,9 @@ Read [references/routing-and-briefs.md](./references/routing-and-briefs.md) for 
 Follow these strict native Swarm operational rules:
 1. **Zero-Friction Dual-Mode Execution (MCP for Coordinator + CLI for Swarm Workers)**:
    - The **Coordinator** runs Step 1 preflight via MCP (`codex_status` + `coding_bridge_status`) or `~/.local/bin/codex-bridge status` / `~/.local/bin/coding-bridge status`.
-   - **Native Swarm workers (`swarm(action="add")`) NEVER call `call_mcp_tool`** (Antigravity restricts MCP access inside child Swarm workers). Instead, every external-model Swarm worker (`@codex-worker`, `@codex-assets`, `@claude-oauth-worker`, `@glm-worker`, `@minimax-worker`, `@deepseek-worker`, `@xai-worker`, `@kimi-worker`, `@qwen-worker`, `@mimo-worker`, `@hy4-worker`, `@openrouter-worker`, `@<custom>-worker`, and cross-model `@verifier`) directly runs the local dual-mode CLI shims via `run_command` (with `WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 540` and a `<<'EOF'` JSON stdin heredoc so quotes/newlines never break):
+   - **Native Swarm workers (`swarm(action="add")`) NEVER call `call_mcp_tool`** (Antigravity restricts MCP access inside child Swarm workers). Instead, every external-model Swarm worker (`@codex-worker`, `@codex-assets`, `@claude-oauth-worker`, `@grok-oauth-worker`, `@glm-worker`, `@minimax-worker`, `@deepseek-worker`, `@xai-worker`, `@kimi-worker`, `@qwen-worker`, `@mimo-worker`, `@hy4-worker`, `@openrouter-worker`, `@<custom>-worker`, and cross-model `@verifier`) directly runs the local dual-mode CLI shims via `run_command` (with `WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 540` and a `<<'EOF'` JSON stdin heredoc so quotes/newlines never break):
      - Codex workers: `~/.local/bin/codex-bridge <run|reply|generate-image|review|status>`
-     - All other providers: `~/.local/bin/coding-bridge <run|reply|review|status>`
+     - All other providers (including `grok-oauth`, which the shim drives through the official `grok` CLI): `~/.local/bin/coding-bridge <run|reply|review|status>`
    - This gives **100% true multi-worker parallelism** inside isolated `workspace: "share"` copies, full Swarm Graph visibility, direct peer-to-peer `@verifier` fix loops, and **zero MCP permission errors visible to the user**.
    - **Silent fallback**: Only if a worker encounters an OS terminal-sandbox network block, it quietly asks `@coordinator` on the board, and the Coordinator dispatches that call asynchronously via `define_subagent(..., EnableMCPTools: true)` / `call_mcp_tool`.
 2. **Coordinator stays lightweight and responsive**: Do not do heavy technical work inline; keep coordinator turns short (brief, judge, land, report).
@@ -109,7 +112,7 @@ Follow these strict native Swarm operational rules:
      - **`@name` is a wakeup doorbell, never a CC**: tell authors to `@mention` `@verifier` when ready (and tag `@coordinator` only on blockers, decisions, or when no verifier exists); tell `@verifier` to tag the specific author on issues and `@coordinator [done] ...` once approved
      - When `@verifier` requests revisions, resume via `codex_reply` or `coding_agent_reply` using the saved ID rather than restarting from scratch
 5. **Cross-model `@verifier`**:
-   - Pair authors with a verifier from a **different model family** (e.g., `codex_review` auditing `glm-worker` + `minimax-worker` diffs, or `coding_agent_review(provider="minimax"|"glm"|"<custom>")` auditing `codex-worker` diffs), plus running the real test/build suite.
+   - Pair authors with a verifier from a **different model family** (e.g., `codex_review` auditing `glm-worker` + `minimax-worker` diffs, or `coding_agent_review(provider="grok-oauth"|"minimax"|"glm"|"<custom>")` auditing `codex-worker` diffs — `grok-oauth` reviews run under `--sandbox read-only --disable-web-search` with the bridge supplying the git diff), plus running the real test/build suite.
 6. **Add `@monitor`** (when `swarm_monitor` is in your skill list):
    - Add `monitor` (on `Gemini 4 Hydrogen`, `workspace: "inherit"`) with brief: `"You are this swarm's stall monitor. Load the swarm_monitor skill and follow it. Post only to break a stall."` Do not load `swarm_monitor` yourself.
 7. **Write `plan.json` & show `open_board`**:
