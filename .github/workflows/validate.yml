@@ -122,6 +122,77 @@ jobs:
                   assert isinstance(value, expected_type) and value, (script, key)
           PY
 
+      - name: Test Grok OAuth dispatch
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          from tempfile import TemporaryDirectory
+
+          script = "plugins/coding-bridge/scripts/coding-mcp-server.mjs"
+          with TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              grok = root / "grok"
+              grok.write_text("""#!/usr/bin/env python3
+          import json, os, sys
+          from pathlib import Path
+          assert 'XAI_API_KEY' not in os.environ and 'GROK_API_KEY' not in os.environ
+          args = sys.argv[1:]
+          with open(os.environ['GROK_TEST_LOG'], 'a') as out:
+              out.write(json.dumps(args) + '\\n')
+          if args == ['--version']:
+              print('grok 1.0.104 (test)')
+          elif args == ['models']:
+              print('You are not authenticated.' if os.environ.get('GROK_TEST_LOGGED_OUT') else 'Available models')
+          elif os.environ.get('GROK_TEST_ERROR'):
+              print(json.dumps({'type': 'error', 'message': 'test error'}))
+          else:
+              print(json.dumps({'text': 'done', 'sessionId': 'sess', 'requestId': 'req', 'stopReason': 'EndTurn'}))
+          """)
+              grok.chmod(0o755)
+              config = root / "bridge.env"
+              config.write_text("GROK_OAUTH_MODEL=grok-4.6\nGROK_OAUTH_MODEL_EFFORT=minimal\nGROK_BUILD_MODEL=ignored\n")
+              env = dict(os.environ, HOME=tmp, GROK_BIN=str(grok), CODING_BRIDGE_ENV=str(config),
+                         GROK_TEST_LOG=str(root / "log"), XAI_API_KEY="test", GROK_API_KEY="test")
+              def call(name, args, extra=None):
+                  result = subprocess.run(["node", script, "--cli", name, "--args", json.dumps(args)],
+                                          env=dict(env, **(extra or {})), capture_output=True, text=True, timeout=30)
+                  return result.returncode, json.loads(result.stdout)
+              code, status = call("status", {"verify_new": False})
+              assert "grok-oauth" in status["ready_providers"]
+              assert status["grok_version"] == "grok 1.0.104 (test)"
+              assert "grok-build" not in status["custom_providers_discovered"]
+              assert status["providers"]["grok-oauth"]["suggested_worker_name"] == "grok-oauth-worker"
+              code, result = call("run", {"provider": "grok-build", "cwd": tmp, "prompt": "hello"})
+              assert code == 0 and result["provider"] == "grok-oauth" and result["session_id"] == "sess"
+              assert result["request_id"] == "req" and result["stop_reason"] == "EndTurn"
+              args = json.loads((root / "log").read_text().splitlines()[-1])
+              assert args == ['-p', 'hello', '--output-format', 'json', '--cwd', tmp, '-m', 'grok-4.6', '--reasoning-effort', 'minimal', '--always-approve', '--disable-web-search']
+              code, result = call("reply", {"provider": "xai-oauth", "cwd": tmp, "prompt": "again", "session_id": "sess", "mode": "accept-edits"})
+              args = json.loads((root / "log").read_text().splitlines()[-1])
+              assert code == 0 and ['-r', 'sess'] == args[args.index('-r'):args.index('-r')+2]
+              assert ['--permission-mode', 'acceptEdits'] == args[args.index('--permission-mode'):args.index('--permission-mode')+2]
+              subprocess.run(['git', 'init', '-q', tmp], check=True)
+              (root / 'reviewed.txt').write_text('staged review content\n')
+              subprocess.run(['git', '-C', tmp, 'add', 'reviewed.txt'], check=True)
+              code, result = call("review", {"provider": "grok-oauth", "cwd": tmp})
+              args = json.loads((root / "log").read_text().splitlines()[-1])
+              assert code == 0 and '--sandbox' in args and 'read-only' in args and 'read_file,grep,list_dir' in args and '--disable-web-search' in args
+              assert 'staged review content' in args[args.index('-p') + 1]
+              code, result = call("run", {"provider": "grok-oauth", "cwd": tmp, "prompt": "x"}, {"GROK_TEST_ERROR": "1"})
+              assert code == 1 and result['errors'] == ['test error']
+              code, status = call("status", {"verify_new": False}, {"GROK_TEST_LOGGED_OUT": "1"})
+              assert status['providers']['grok-oauth']['oauth_status']['status'] == 'not_logged_in'
+              code, status = call("status", {"verify_new": False}, {"GROK_BIN": "/nonexistent"})
+              assert status['grok_bin'] is None and status['grok_version'] is None
+              assert status['providers']['grok-oauth']['oauth_status']['status'] == 'not_installed'
+              config.write_text('GROK_OAUTH_ENABLED=false\n')
+              code, status = call("status", {"verify_new": False})
+              assert status['providers']['grok-oauth']['anthropic_check']['status'] == 'disabled'
+          PY
+
       - name: Smoke test piped installer
         run: |
           set -o pipefail

@@ -14,14 +14,14 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const SERVER_INFO = {
   name: "coding-bridge",
-  version: "1.3.1",
+  version: "1.4.0",
 };
 
 const DEFAULT_TIMEOUT_SEC = 540;
@@ -41,6 +41,8 @@ const PROVIDER_ALIASES = {
   "anthropic-oauth": "claude-oauth",
   "claude-api": "anthropic",
   grok: "xai",
+  "grok-build": "grok-oauth",
+  "xai-oauth": "grok-oauth",
   zai: "glm",
   zhipu: "glm",
   moonshot: "kimi",
@@ -68,6 +70,19 @@ const BUILTIN_PROVIDERS = {
     modelEnvKeys: ["CLAUDE_OAUTH_MODEL"],
     effortEnvKeys: ["CLAUDE_OAUTH_MODEL_EFFORT", "CLAUDE_OAUTH_EFFORT"],
     roleEnvKeys: ["CLAUDE_OAUTH_ROLE", "CLAUDE_OAUTH_DESCRIPTION"],
+  },
+  "grok-oauth": {
+    prefix: "GROK_OAUTH",
+    label: "xAI Grok (Native OAuth via `grok login`)",
+    authMode: "oauth",
+    defaultBaseUrl: "",
+    defaultModel: "",
+    defaultEffort: "",
+    defaultRole: "Software engineering, reasoning, and independent review via Grok OAuth",
+    enabledEnvKeys: ["GROK_OAUTH_ENABLED"],
+    modelEnvKeys: ["GROK_OAUTH_MODEL"],
+    effortEnvKeys: ["GROK_OAUTH_MODEL_EFFORT", "GROK_OAUTH_EFFORT"],
+    roleEnvKeys: ["GROK_OAUTH_ROLE"],
   },
   anthropic: {
     prefix: "ANTHROPIC",
@@ -229,6 +244,8 @@ const BUILTIN_PROVIDERS = {
 // Built-in prefixes, their aliases, and unrelated system env namespaces
 const RESERVED_PREFIXES = new Set([
   "CLAUDE_OAUTH",
+  "GROK_OAUTH",
+  "GROK_BUILD",
   "ANTHROPIC",
   "ANTHROPIC_BRIDGE",
   "CLAUDE_API",
@@ -285,10 +302,10 @@ function normalizeProviderSlug(raw) {
   return PROVIDER_ALIASES[slug] || slug;
 }
 
-function normalizeEffort(raw) {
+function normalizeEffort(raw, provider = "") {
   if (typeof raw !== "string") return "";
   const val = raw.trim().toLowerCase();
-  return VALID_EFFORTS.includes(val) ? val : "";
+  return (provider === "grok-oauth" ? ["none", "minimal", ...VALID_EFFORTS] : VALID_EFFORTS).includes(val) ? val : "";
 }
 
 function normalizeAuthMode(raw, fallback = "api_key") {
@@ -364,10 +381,10 @@ function discoverAllProviders() {
   // 1. Built-in providers
   for (const [slug, spec] of Object.entries(BUILTIN_PROVIDERS)) {
     const rawEffort = pickConfigValue(spec.effortEnvKeys, fileVars) || spec.defaultEffort;
-    const defaultEffort = normalizeEffort(rawEffort);
+    const defaultEffort = normalizeEffort(rawEffort, slug);
     const effortWarning =
       rawEffort && !defaultEffort
-        ? `Invalid ${spec.prefix}_MODEL_EFFORT="${rawEffort}" (expected one of: ${VALID_EFFORTS.join(", ")})`
+        ? `Invalid ${spec.prefix}_MODEL_EFFORT="${rawEffort}" (expected one of: ${(slug === "grok-oauth" ? ["none", "minimal", ...VALID_EFFORTS] : VALID_EFFORTS).join(", ")})`
         : null;
     const roleHint = pickConfigValue(spec.roleEnvKeys, fileVars) || spec.defaultRole;
 
@@ -390,9 +407,9 @@ function discoverAllProviders() {
         effortWarning,
         roleHint,
         disabledByConfig,
-        configured: !disabledByConfig, // Actual OAuth login status is checked via `claude auth status`
+        configured: !disabledByConfig, // Actual OAuth login status is checked on use
         missingFields: [],
-        suggestedWorkerName: "claude-oauth-worker",
+        suggestedWorkerName: `${slug}-worker`,
       });
       continue;
     }
@@ -688,11 +705,47 @@ function resolveClaudeBin() {
   return "claude";
 }
 
+function resolveGrokBin() {
+  if (process.env.GROK_BIN) return process.env.GROK_BIN;
+  const candidates = [join(homedir(), ".grok", "bin", "grok"),
+    join(homedir(), ".local", "bin", "grok"),
+    ...buildBasePathEnv().split(":").map((dir) => join(dir || ".", "grok"))];
+  return candidates.find((candidate) => {
+    try { accessSync(candidate, constants.X_OK); return true; } catch { return false; }
+  }) || null;
+}
+
+function buildGrokEnv() {
+  const env = { ...process.env, PATH: buildBasePathEnv(), NO_COLOR: "1" };
+  delete env.XAI_API_KEY;
+  delete env.GROK_API_KEY;
+  return env;
+}
+
+async function checkGrokOAuthStatus(grokBin) {
+  const instructions = "Run `grok login` or `grok login --device-auth`.";
+  if (!grokBin) return { logged_in: false, status: "not_installed", instructions };
+  const res = await runProcess(grokBin, ["models"], {
+    cwd: homedir(), env: buildGrokEnv(), timeoutSec: 15,
+  });
+  if (res.exitCode === -1 && /Process spawn error/.test(res.stderr)) {
+    return { logged_in: false, status: "not_installed", instructions, error: res.stderr.trim() };
+  }
+  if (res.exitCode !== 0 || res.timedOut) {
+    return { logged_in: false, status: "check_failed", instructions,
+      error: (res.stderr || res.stdout).trim() || "grok models failed" };
+  }
+  const loggedIn = !/You are not authenticated\./i.test(res.stdout);
+  return { logged_in: loggedIn, status: loggedIn ? "verified" : "not_logged_in",
+    ...(!loggedIn ? { instructions } : {}) };
+}
+
 function buildBasePathEnv() {
   const extraPaths = [
     "/opt/homebrew/bin",
     "/usr/local/bin",
     join(homedir(), ".local", "bin"),
+    join(homedir(), ".grok", "bin"),
     join(homedir(), ".npm-global", "bin"),
     "/usr/bin",
     "/bin",
@@ -977,6 +1030,32 @@ function appendModePermissionArgs(args, mode, { allowWebSearch = false } = {}) {
   }
 }
 
+async function runGrok({ cfg, cwd, prompt, model, effort, mode, timeoutSec, sessionId, allowWebSearch = false }) {
+  const args = ["-p", prompt, "--output-format", "json", "--cwd", cwd];
+  if (model) args.push("-m", model);
+  if (effort) args.push("--reasoning-effort", effort);
+  if (sessionId) args.push("-r", sessionId);
+  if (mode === "readonly") {
+    args.push("--sandbox", "read-only", "--permission-mode", "plan", "--tools", "read_file,grep,list_dir", "--disable-web-search");
+  } else {
+    if (mode === "accept-edits") args.push("--permission-mode", "acceptEdits");
+    else args.push("--always-approve");
+    if (!allowWebSearch) args.push("--disable-web-search");
+  }
+  const proc = await runProcess(resolveGrokBin(), args, { cwd, env: buildGrokEnv(), timeoutSec });
+  const parsed = parseClaudeJsonOutput(proc.stdout);
+  const ok = !proc.timedOut && proc.exitCode === 0 && parsed && parsed.type !== "error" && typeof parsed.text === "string";
+  const payload = {
+    ok: Boolean(ok), provider: cfg.provider, auth_mode: "oauth", model: model || "(grok-cli-default)",
+    effort: effort || null, base_url: null, cwd, session_id: parsed?.sessionId || sessionId || null,
+    request_id: parsed?.requestId || null, stop_reason: parsed?.stopReason || null,
+    exit_code: proc.exitCode, timed_out: proc.timedOut,
+    final_message: truncateText(typeof parsed?.text === "string" ? parsed.text.trim() : ""),
+  };
+  if (!ok) payload.errors = [parsed?.message, proc.stderr.trim(), !parsed ? "Invalid or empty Grok JSON output" : null].filter(Boolean).map((v) => truncateText(String(v), 4000));
+  return { isError: !ok, text: JSON.stringify(payload, null, 2) };
+}
+
 async function pingEndpoint(baseUrl) {
   const targetUrl = `${baseUrl.replace(/\/+$/, "")}/v1/messages`;
   const start = Date.now();
@@ -1006,9 +1085,12 @@ async function pingEndpoint(baseUrl) {
 
 async function handleBridgeStatus(input) {
   const claudeBin = resolveClaudeBin();
-  const [ver, oauthStatus] = await Promise.all([
+  const grokBin = resolveGrokBin();
+  const [ver, oauthStatus, grokVer, grokStatus] = await Promise.all([
     runProcess(claudeBin, ["--version"], { cwd: homedir(), timeoutSec: 15 }),
     checkClaudeOAuthStatus(claudeBin),
+    grokBin ? runProcess(grokBin, ["--version"], { cwd: homedir(), env: buildGrokEnv(), timeoutSec: 15 }) : null,
+    checkGrokOAuthStatus(grokBin),
   ]);
 
   const allProviders = discoverAllProviders();
@@ -1022,7 +1104,8 @@ async function handleBridgeStatus(input) {
   const results = await Promise.all(
     entries.map(async (cfg) => {
       if (cfg.authMode === "oauth") {
-        const isReady = !cfg.disabledByConfig && Boolean(oauthStatus.logged_in);
+        const status = cfg.provider === "grok-oauth" ? grokStatus : oauthStatus;
+        const isReady = !cfg.disabledByConfig && Boolean(status.logged_in);
         return [
           cfg.provider,
           {
@@ -1033,18 +1116,18 @@ async function handleBridgeStatus(input) {
             configured: isReady,
             disabled_by_config: cfg.disabledByConfig,
             base_url: cfg.baseUrl,
-            default_model: cfg.defaultModel || "(claude-cli-default)",
+            default_model: cfg.defaultModel || (cfg.provider === "grok-oauth" ? "(grok-cli-default)" : "(claude-cli-default)"),
             default_effort: cfg.defaultEffort || null,
             ...(cfg.effortWarning ? { effort_warning: cfg.effortWarning } : {}),
             role_hint: cfg.roleHint,
             suggested_worker_name: cfg.suggestedWorkerName,
-            oauth_status: oauthStatus,
+            oauth_status: status,
             anthropic_check: {
               status: cfg.disabledByConfig
                 ? "disabled"
-                : oauthStatus.logged_in
+                : status.logged_in
                   ? "verified"
-                  : "not_logged_in",
+                  : (status.status || "not_logged_in"),
               ok: isReady,
               auth_mode: "oauth",
             },
@@ -1127,6 +1210,8 @@ async function handleBridgeStatus(input) {
     isError: ver.exitCode !== 0,
     text: JSON.stringify(
       {
+        grok_bin: grokVer?.exitCode === 0 ? grokBin : null,
+        grok_version: grokVer?.exitCode === 0 ? (grokVer.stdout || grokVer.stderr).trim() : null,
         claude_bin: claudeBin,
         claude_version: (ver.stdout || ver.stderr).trim(),
         env_file: getEnvFilePath(),
@@ -1146,8 +1231,13 @@ async function assertProviderReady(cfg) {
   if (cfg.authMode === "oauth") {
     if (cfg.disabledByConfig) {
       throw new Error(
-        `Provider "claude-oauth" is disabled via CLAUDE_OAUTH_ENABLED=false in ${cfg.envFile}.`
+        `Provider "${cfg.provider}" is disabled via ${cfg.envPrefix}_ENABLED=false in ${cfg.envFile}.`
       );
+    }
+    if (cfg.provider === "grok-oauth") {
+      const status = await checkGrokOAuthStatus(resolveGrokBin());
+      if (!status.logged_in) throw new Error(`Grok OAuth ${status.status}. ${status.instructions}${status.error ? ` ${status.error}` : ""}`);
+      return;
     }
     const status = await checkClaudeOAuthStatus(resolveClaudeBin());
     if (!status.logged_in) {
@@ -1178,12 +1268,17 @@ async function handleAgentRun(input) {
     typeof input.model === "string" && input.model.trim()
       ? input.model.trim()
       : cfg.defaultModel;
-  const effort = normalizeEffort(input.effort) || cfg.defaultEffort || "";
+  const effort = normalizeEffort(input.effort, cfg.provider) || cfg.defaultEffort || "";
   const mode = ["edit", "readonly", "accept-edits"].includes(input.mode)
     ? input.mode
     : "edit";
   const ephemeral = input.ephemeral === true;
   const timeoutSec = clampTimeoutSec(input.timeout_seconds);
+
+  if (cfg.provider === "grok-oauth") {
+    if (ephemeral) throw new Error("Grok CLI does not support ephemeral sessions; omit ephemeral or use another provider.");
+    return runGrok({ cfg, cwd, prompt: input.prompt, model, effort, mode, timeoutSec, allowWebSearch: input.allow_web_search === true });
+  }
 
   const args = buildBaseClaudeArgs({
     authMode: cfg.authMode,
@@ -1240,12 +1335,16 @@ async function handleAgentReply(input) {
     typeof input.model === "string" && input.model.trim()
       ? input.model.trim()
       : cfg.defaultModel;
-  const effort = normalizeEffort(input.effort) || cfg.defaultEffort || "";
+  const effort = normalizeEffort(input.effort, cfg.provider) || cfg.defaultEffort || "";
   const mode = ["edit", "readonly", "accept-edits"].includes(input.mode)
     ? input.mode
     : "edit";
   const timeoutSec = clampTimeoutSec(input.timeout_seconds);
   const sessionId = input.session_id.trim();
+
+  if (cfg.provider === "grok-oauth") {
+    return runGrok({ cfg, cwd, prompt: input.prompt, model, effort, mode, timeoutSec, sessionId, allowWebSearch: input.allow_web_search === true });
+  }
 
   const args = buildBaseClaudeArgs({
     authMode: cfg.authMode,
@@ -1284,6 +1383,34 @@ async function handleAgentReply(input) {
   });
 }
 
+// Grok's read-only tool allowlist deliberately excludes terminal commands, so
+// collect the requested Git changes before starting the sandboxed reviewer.
+async function collectGrokReviewDiff(cwd, target, input) {
+  async function git(args) {
+    const result = await runProcess("git", args, { cwd, timeoutSec: 15 });
+    if (result.exitCode !== 0 || result.timedOut) {
+      throw new Error(`Unable to prepare Grok review: ${result.stderr.trim() || "git command failed"}`);
+    }
+    return result.stdout;
+  }
+  const diffFlags = ["--no-ext-diff", "--no-textconv"];
+  let diff;
+  if (target === "uncommitted") {
+    const status = await git(["status", "--short"]);
+    const unstaged = await git(["diff", ...diffFlags, "--"]);
+    const staged = await git(["diff", "--cached", ...diffFlags, "--"]);
+    diff = `Git status (untracked file contents are not included):\n${status}\nStaged diff:\n${staged}\nUnstaged diff:\n${unstaged}`;
+  } else {
+    const ref = target === "base" ? input.base_branch : input.commit_sha;
+    const sha = (await git(["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`])).trim();
+    diff = target === "base"
+      ? await git(["diff", ...diffFlags, `${sha}...HEAD`, "--"])
+      : await git(["show", "--format=fuller", ...diffFlags, sha, "--"]);
+  }
+  if (diff.length > 1000000) throw new Error("Grok review diff exceeds 1,000,000 characters; narrow the review scope.");
+  return diff;
+}
+
 async function handleAgentReview(input) {
   const cfg = resolveProviderConfig(input.provider);
   await assertProviderReady(cfg);
@@ -1296,7 +1423,7 @@ async function handleAgentReview(input) {
     typeof input.model === "string" && input.model.trim()
       ? input.model.trim()
       : cfg.defaultModel;
-  const effort = normalizeEffort(input.effort) || cfg.defaultEffort || "";
+  const effort = normalizeEffort(input.effort, cfg.provider) || cfg.defaultEffort || "";
   const timeoutSec = clampTimeoutSec(input.timeout_seconds);
 
   let scopeHint =
@@ -1324,6 +1451,12 @@ async function handleAgentReview(input) {
   ]
     .filter(Boolean)
     .join("\n");
+
+  if (cfg.provider === "grok-oauth") {
+    const diff = await collectGrokReviewDiff(cwd, target, input);
+    const prompt = `${reviewPrompt}\n\nTerminal access is disabled. Review the supplied Git output below; do not attempt Git commands.\n\n${diff}`;
+    return runGrok({ cfg, cwd, prompt, model, effort, mode: "readonly", timeoutSec });
+  }
 
   const args = buildBaseClaudeArgs({
     authMode: cfg.authMode,
@@ -1362,7 +1495,7 @@ const TOOLS = [
   {
     name: "coding_bridge_status",
     description:
-      "Hot-discover all 11 built-in providers (`claude-oauth` via `claude login`, `anthropic`, `xai`, `glm`, `minimax`, `deepseek`, `kimi`, `qwen`, `mimo`, `hy4`, `openrouter`) plus any custom `<PREFIX>_*` Anthropic-compatible providers from ~/.config/coding-bridge.env. On first sight of any newly configured/changed API provider (when `verify_new` is true, default), runs a fast 16-token Anthropic `/v1/messages` handshake probe and caches verified providers.",
+      "Hot-discover all 12 built-in providers (`grok-oauth` via `grok login`, `claude-oauth` via `claude login`, `anthropic`, `xai`, `glm`, `minimax`, `deepseek`, `kimi`, `qwen`, `mimo`, `hy4`, `openrouter`) plus any custom `<PREFIX>_*` Anthropic-compatible providers from ~/.config/coding-bridge.env. On first sight of any newly configured/changed API provider (when `verify_new` is true, default), runs a fast 16-token Anthropic `/v1/messages` handshake probe and caches verified providers.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1391,14 +1524,14 @@ const TOOLS = [
   {
     name: "coding_agent_run",
     description:
-      "Run a coding or research task using any ready built-in provider (`'claude-oauth'`, `'anthropic'`, `'xai'`, `'glm'`, `'minimax'`, `'deepseek'`, `'kimi'`, `'qwen'`, `'mimo'`, `'hy4'`, `'openrouter'`) or any custom `<PREFIX>_*` provider discovered from ~/.config/coding-bridge.env via isolated `claude -p`. Returns a `session_id` for `coding_agent_reply`.",
+      "Run a coding or research task using any ready built-in provider (`'grok-oauth'`, `'claude-oauth'`, `'anthropic'`, `'xai'`, `'glm'`, `'minimax'`, `'deepseek'`, `'kimi'`, `'qwen'`, `'mimo'`, `'hy4'`, `'openrouter'`) or any custom `<PREFIX>_*` provider discovered from ~/.config/coding-bridge.env via `grok -p` for Grok OAuth or isolated `claude -p` for other providers. Returns a `session_id` for `coding_agent_reply`.",
     inputSchema: {
       type: "object",
       properties: {
         provider: {
           type: "string",
           description:
-            "Target provider slug (built-in: 'claude-oauth', 'anthropic', 'xai', 'glm', 'minimax', 'deepseek', 'kimi', 'qwen', 'mimo', 'hy4', 'openrouter'; or any custom prefix defined in ~/.config/coding-bridge.env). Call `coding_bridge_status` to list ready providers.",
+            "Target provider slug (built-in: 'grok-oauth', 'claude-oauth', 'anthropic', 'xai', 'glm', 'minimax', 'deepseek', 'kimi', 'qwen', 'mimo', 'hy4', 'openrouter'; or any custom prefix defined in ~/.config/coding-bridge.env). Call `coding_bridge_status` to list ready providers.",
         },
         prompt: {
           type: "string",
@@ -1420,19 +1553,19 @@ const TOOLS = [
         model: {
           type: "string",
           description:
-            "Optional model override (defaults to the provider's `<PREFIX>_MODEL`, or Claude Code default for `claude-oauth`).",
+            "Optional model override (defaults to the provider's `<PREFIX>_MODEL`, or the respective CLI default for OAuth providers).",
         },
         effort: {
           type: "string",
-          enum: VALID_EFFORTS,
+          enum: ["none", "minimal", ...VALID_EFFORTS],
           description:
-            "Optional reasoning effort override (low, medium, high, xhigh, max). Defaults to `<PREFIX>_MODEL_EFFORT` if set in ~/.config/coding-bridge.env.",
+            "Optional reasoning effort override (low, medium, high, xhigh, max; Grok also supports none and minimal). Defaults to `<PREFIX>_MODEL_EFFORT` if set in ~/.config/coding-bridge.env.",
         },
         ephemeral: {
           type: "boolean",
           default: false,
           description:
-            "If true, do not persist the session (disables `coding_agent_reply`). Default false.",
+            "If true, do not persist the session (disables `coding_agent_reply`). Unsupported by grok-oauth. Default false.",
         },
         allow_web_search: {
           type: "boolean",
@@ -1485,9 +1618,9 @@ const TOOLS = [
         },
         effort: {
           type: "string",
-          enum: VALID_EFFORTS,
+          enum: ["none", "minimal", ...VALID_EFFORTS],
           description:
-            "Optional reasoning effort override (low, medium, high, xhigh, max). Defaults to `<PREFIX>_MODEL_EFFORT` if set.",
+            "Optional reasoning effort override (low, medium, high, xhigh, max; Grok also supports none and minimal). Defaults to `<PREFIX>_MODEL_EFFORT` if set.",
         },
         allow_web_search: {
           type: "boolean",
@@ -1515,7 +1648,7 @@ const TOOLS = [
         provider: {
           type: "string",
           description:
-            "Reviewer provider slug (e.g. 'claude-oauth', 'anthropic', 'xai', 'glm', 'minimax', 'deepseek', 'kimi', 'qwen', 'openrouter', or any custom provider).",
+            "Reviewer provider slug (e.g. 'grok-oauth', 'claude-oauth', 'anthropic', 'xai', 'glm', 'minimax', 'deepseek', 'kimi', 'qwen', 'openrouter', or any custom provider).",
         },
         cwd: {
           type: "string",
@@ -1546,9 +1679,9 @@ const TOOLS = [
         },
         effort: {
           type: "string",
-          enum: VALID_EFFORTS,
+          enum: ["none", "minimal", ...VALID_EFFORTS],
           description:
-            "Optional reasoning effort override (low, medium, high, xhigh, max). Defaults to `<PREFIX>_MODEL_EFFORT` if set.",
+            "Optional reasoning effort override (low, medium, high, xhigh, max; Grok also supports none and minimal). Defaults to `<PREFIX>_MODEL_EFFORT` if set.",
         },
         timeout_seconds: {
           type: "number",

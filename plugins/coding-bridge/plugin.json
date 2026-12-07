@@ -1,8 +1,8 @@
 {
   "name": "coding-bridge",
   "displayName": "Coding Bridge",
-  "version": "1.3.1",
-  "description": "Drive Claude OAuth (claude login), Anthropic API, xAI Grok, GLM-5.4, MiniMax-M4, DeepSeek, Kimi, Qwen, Xiaomi MiMo, Tencent Hy4, OpenRouter, and any custom Anthropic-compatible `<PREFIX>_*` model inside Antigravity and /swarm.",
+  "version": "1.4.0",
+  "description": "Drive Claude OAuth (claude login), Grok OAuth (grok login), Anthropic API, xAI Grok, GLM-5.4, MiniMax-M4, DeepSeek, Kimi, Qwen, Xiaomi MiMo, Tencent Hy4, OpenRouter, and any custom Anthropic-compatible `<PREFIX>_*` model inside Antigravity and /swarm.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Call coding_bridge_status with verify_new=true to inspect Claude OAuth and verify all configured Anthropic-compatible models",
