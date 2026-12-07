@@ -21,8 +21,6 @@
   <em>左侧：<code>/all-in-1-swarm</code> 终端实时流程 · 右侧：<code>agy</code> 指挥官蜂调度并行 Provider 工蜂与跨模型交叉验证</em>
 </p>
 
----
-
 ## ⚡ 30 秒快速开始
 
 ```bash
@@ -54,8 +52,6 @@ curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/i
 - **专业化路由** —— 网页搜索固定走 Antigravity 原生 Google 搜索；位图生成优先交给 Codex `image_gen`。
 - **优雅降级** —— 未配置的后端会被直接跳过，绝不致命。
 
----
-
 ## 为什么不只用原生 `/swarm`？
 
 | 能力 | 原生 `/swarm` | **`all-in-1-swarm`** |
@@ -70,8 +66,6 @@ curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/i
 
 原生能力一个不少：实时 Swarm 看板、Graph 回放、`workspace: "share"` 并行隔离、`@monitor` 卡死恢复、
 多轮 `thread_id` 修复闭环。你只是不再被锁死在单一模型家族上。
-
----
 
 ## 🐝 认识蜂群
 
@@ -100,8 +94,6 @@ curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/i
 所有 Provider 都以 `@<provider>-worker` 工蜂的形式暴露给协调者。API 类 Provider 的配置从 `~/.config/coding-bridge.env`
 热加载（改完即生效，无需重启），并按凭据指纹做一次缓存式 `POST <BASE_URL>/v1/messages` 探测验证；OAuth 类 Provider
 则直接复用官方 CLI 的登录态（`claude-oauth` 看 `claude auth status`，`grok-oauth` 看 `grok models`），完全不需要 API Key。
-
----
 
 ## 🇨🇳 国内 Coding Plan / Anthropic 兼容端点速查表
 
@@ -423,8 +415,6 @@ all-in-1-swarm/
 披露的 `SKILL.md`。随后用 `agy plugin validate --strict` 与上面的 stdio 冒烟测试验证。
 
 </details>
-
----
 
 ## 贡献
 

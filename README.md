@@ -21,8 +21,6 @@
   <em>Left: <code>/all-in-1-swarm</code> live terminal flow · Right: <code>agy</code> Commander Bee dispatching parallel provider bees &amp; cross-model verification</em>
 </p>
 
----
-
 ## ⚡ 30-Second Quick Start
 
 ```bash
@@ -56,8 +54,6 @@ and seeds `~/.config/coding-bridge.env` at `0600` — never overwriting credenti
 - **Specialized routing** — web search stays on Antigravity's native Google Search; raster images go to Codex `image_gen`.
 - **Graceful degradation** — unconfigured backends are simply skipped, never fatal.
 
----
-
 ## Why not just use `/swarm`?
 
 | Capability | Native `/swarm` | **`all-in-1-swarm`** |
@@ -73,8 +69,6 @@ and seeds `~/.config/coding-bridge.env` at `0600` — never overwriting credenti
 You keep every native superpower — live Swarm Board, Graph replay, `workspace: "share"` parallel
 isolation, `@monitor` stall recovery, multi-turn `thread_id` fix loops. You just stop being limited
 to a single model family.
-
----
 
 ## 🐝 Meet the Swarm
 
@@ -104,8 +98,6 @@ Everything is exposed as `@<provider>-worker` bees. API providers are hot-reload
 `~/.config/coding-bridge.env` and verified once per credential fingerprint via a cached
 `POST <BASE_URL>/v1/messages` probe; the OAuth providers are detected from their official CLI sessions
 (`claude auth status` for `claude-oauth`, `grok models` for `grok-oauth`) and never need an API key.
-
----
 
 ## Real workflows to try
 
@@ -383,8 +375,6 @@ all-in-1-swarm/
 **Build your own bridge.** Mirror `plugins/coding-bridge/`: a manifest, an `mcp_config.json`, a 128×128 `logo.svg` legible on light and dark themes, an executable (`0755`) single-file ESM server, and a progressive-disclosure `SKILL.md`. Then validate with `agy plugin validate --strict` and the stdio smoke test above.
 
 </details>
-
----
 
 ## Contributing
 
