@@ -95,14 +95,14 @@ Use the engine's assigned reviewer and `brief` with `evidenceDir` and `receiptPa
 
 Set the bridge `cwd` to `path.dirname(evidenceDir)`, the isolated `evidence-<bundle>-<receipt>` directory. It contains both `bundle/` (`evidenceDir`) and `replay.json` (`receiptPath`). Using `evidenceDir` as `cwd` places the receipt outside the read-only sandbox. Do not use `codex-bridge review` or `coding-bridge review`. Those commands require a Git repository, and the evidence directory has no Git metadata.
 
-Keep the full UTF-8 prompt strictly below 4,000 bytes. Leave the patch in its evidence file, which the engine caps at 96,000 bytes. Record `INCOMPLETE` if the reviewer cannot read or validate the full evidence.
+Keep the full UTF-8 prompt strictly below 4,000 bytes. Leave the patch in its evidence file, which the engine caps at 96,000 bytes. The trusted engine checks bundle member byte lengths and SHA-256 digests and verifies the replay receipt's SHA-256 before exporting the evidence. Record `INCOMPLETE` only when required evidence files or fields are missing or unreadable.
 
 ```text
 You are {reviewer} in a fresh session for ticket {ticket}, bundle {bundle}, planEpoch {planEpoch}, seat {seat}.
 Follow the engine review brief for this seat.
-Read {evidenceDir}/manifest.json and verify manifest.content_sha256 === {bundle}, the pinned bundle ID.
-Before voting PASS, verify every file's byte length and SHA-256 against manifest.members, including diff.patch, eval.json, and any asi/ and files/ members.
-Read the shell replay receipt at {receiptPath}. Verify its SHA-256 equals {receipt} and match its bundle, ticket, planEpoch, and seat. Check the frozen scope and hard invariants.
+Read {evidenceDir}/manifest.json and check manifest.content_sha256 === {bundle}.
+Confirm every file listed in manifest.members is present and readable. Inspect diff.patch, eval.json, and any asi/ and files/ members.
+Read {receiptPath} and match its bundle, ticket, planEpoch, and seat to the assigned values. Confirm passed: true. If a shell hash tool is available in this session, compare each member's SHA-256 with manifest.members and the receipt's SHA-256 with {receipt}. Check the frozen scope and hard invariants.
 Seat 0 focuses on correctness. Seat 1 focuses on scope and evidence integrity.
 Seat 2, if assigned, focuses on trade-offs and claimed improvement.
 Return only {"verdict":"PASS|VETO|INCOMPLETE","findings":[{"kind":"hard|advisory|missing","rule":null,"unit":null,"evidence":[],"statement":"…","remedy":"…"}]}.
