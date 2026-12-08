@@ -22,7 +22,7 @@ Coordinate candidate generation and independent review with native Swarm and the
 
 Use the selected repository and preserve its `--state-dir` and `--run` across turns. If the CLI returns `AMBIGUOUS_RUN`, use its candidate IDs to resolve the run before mutating state.
 
-In Feishu, use the full `/all-in-1-swarm-evolve` or `/all-in-1-swarm-optimize` command and pass `--run ID` on every `status`, `resume`, `stop`, and `apply` sub-intent. To pause a run during an active turn, send standalone `/stop` first to abort that turn, then send `/all-in-1-swarm-evolve stop --run ID` (or the optimize equivalent) to pause the durable engine run.
+In Feishu, `feishu-bridge` automatically tracks the active run ID per chat/session, streams live Baseline, Per-Round Score Progression, Alert, and Final Summary & Best Pick cards, and carries your active run across plain-text interview replies. You may omit `--run ID` on `status`, `resume`, `stop`, and `apply` when an active run is tracked in that chat (or pass `--run ID` explicitly to target a specific run). If the Feishu bridge supplies a pre-reserved `--run ID` in the prompt directive, pass that exact `--run ID` to `all-in-1-swarm-evolve init`. To pause a run during an active turn, send standalone `/stop` first to abort that turn, then send `/all-in-1-swarm-evolve stop [--run ID]` (or the optimize equivalent) to pause the durable engine run.
 
 ## Shared Swarm rules
 
@@ -46,4 +46,4 @@ Follow the [`/all-in-1-swarm` skill](../all-in-1-swarm/SKILL.md) for routing and
 
 When the run reaches `RELEASE_READY`, read the finalist's `manifest.json` under `bundles/<status.release.bundle>/` in the run directory. Verify that its `content_sha256` matches `status.release.bundle` and show the user the run ID, that `content_sha256`, and all changed paths from `manifest.files[].path`.
 
-Confirm the user's explicit intent to apply that exact bundle after showing the digest and paths. Never auto-apply. Once confirmed, recheck that the run is still `RELEASE_READY` for the same bundle, then call engine `apply` with its `content_sha256` as `bundle`. Surface repository conflicts and preserve user edits.
+Confirm the user's explicit intent to apply that exact bundle after showing the digest and paths. Never auto-apply. (In Feishu, `feishu-bridge` enforces a preview-first gate showing the Best Pick card with `content_sha256` and changed paths before permitting an `apply` turn, so when the Feishu guard notes the user already reviewed and confirmed via the `apply` command, recheck `RELEASE_READY` for that exact bundle and invoke engine `apply` in that turn.) Once confirmed, recheck that the run is still `RELEASE_READY` for the same bundle, then call engine `apply` with its `content_sha256` as `bundle`. Surface repository conflicts and preserve user edits.

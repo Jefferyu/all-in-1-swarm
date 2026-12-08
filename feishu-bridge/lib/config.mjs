@@ -338,6 +338,20 @@ export function loadConfig({
 
   const defaultStateDir = join(homeDir, ".gemini", "antigravity", "plugin_data", "feishu-bridge");
   const stateDir = expandTilde(merged.FEISHU_STATE_DIR || defaultStateDir, homeDir);
+  const defaultEvolveStateDir = join(
+    homeDir,
+    ".gemini",
+    "antigravity",
+    "plugin_data",
+    "all-in-1-swarm-evolve"
+  );
+  const rawEvolveStateDir = (
+    merged.FEISHU_EVOLVE_STATE_DIR ||
+    merged.EVOLVE_STATE_DIR ||
+    ""
+  ).trim();
+  const evolveStateDirExplicit = Boolean(rawEvolveStateDir);
+  const evolveStateDir = resolve(expandTilde(rawEvolveStateDir || defaultEvolveStateDir, homeDir));
   const defaultAgyHome = join(homeDir, ".gemini", "antigravity-cli");
   const agyHomeExplicit = Boolean((merged.AGY_HOME || "").trim());
   const agyHome = expandTilde(merged.AGY_HOME || defaultAgyHome, homeDir);
@@ -361,6 +375,8 @@ export function loadConfig({
     envFile: resolvedEnvFile,
     homeDir,
     stateDir,
+    evolveStateDir,
+    evolveStateDirExplicit,
     agyHome,
     agyHomeExplicit,
     botProfile: (merged.FEISHU_BOT_PROFILE || "default").trim() || "default",
@@ -404,6 +420,10 @@ export function loadConfig({
     boardPollIntervalMs: parsePositiveInt(merged.FEISHU_BOARD_POLL_MS, 500, {
       min: 100,
       max: 10_000,
+    }),
+    evolvePollIntervalMs: parsePositiveInt(merged.FEISHU_EVOLVE_POLL_MS, 1000, {
+      min: 200,
+      max: 30_000,
     }),
     postTurnWatchMs: parsePositiveInt(merged.FEISHU_POST_TURN_WATCH_MS, 10 * 60 * 1000, {
       min: 0,

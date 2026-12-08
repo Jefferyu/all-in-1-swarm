@@ -22,11 +22,17 @@ import {
 import {
   buildBoardSummaryCard,
   buildDashboardCard,
+  buildEvolveAlertCard,
+  buildEvolveRoundCard,
+  buildEvolveRunPickerCard,
+  buildEvolveStartCard,
+  buildEvolveSummaryCardWithMeta,
   buildFinalCardWithMeta,
   buildHelpCard,
   buildNoticeCard,
   buildSessionPickerCardWithMeta,
   buildWorkerEntryCard,
+  measureFeishuPostEnvelopeBytes,
   shouldEmitWorkerCard,
   truncateForFeishuPost,
 } from "./cards.mjs";
@@ -38,6 +44,13 @@ import {
   stripMentions,
 } from "./commands.mjs";
 import { resolveAllowedWorkspace, revalidateWorkspaceForSpawn } from "./config.mjs";
+import {
+  discoverEvolveRuns,
+  EvolveWatcher,
+  PAUSED_OR_TERMINAL_EVOLVE_PHASES,
+  readEvolveRunPublic,
+  TERMINAL_EVOLVE_PHASES,
+} from "./evolve-watcher.mjs";
 import {
   EventConsumerSupervisor,
   isThreadUnsupportedError,
@@ -241,6 +254,13 @@ export class FeishuBridge {
     this.activeConversations = new Map();
     // Post-turn background swarm watchers: conversationId -> { watcher, stop }
     this.postTurnWatchers = new Map();
+    // Post-turn background evolve watchers: runId -> { watcher, stop, scopeKey }
+    this.postTurnEvolveWatchers = new Map();
+    // In-flight evolve runId reservations held in memory until launch commits (zero premature StateStore eviction)
+    this.pendingEvolveReservations = new Map();
+    // Monotonic ingress counter + verified-preview event sequence map to prevent same-ms/queued apply races
+    this.eventIngressCounter = 0;
+    this.verifiedPreviewEventSeq = new Map();
     // Serialized per-scope command queue + pending count, stop epoch & ingestSeq stop watermark
     this.scopeChains = new Map();
     this.scopePendingCount = new Map();
@@ -320,11 +340,15 @@ export class FeishuBridge {
       run.stoppedByUser = true;
       run.abortController.abort();
       void run.watcher?.stop({ abort: true });
+      void run.evolveWatcher?.stop({ abort: true });
       if (run.completionPromise) {
         runWaits.push(run.completionPromise.catch(() => {}));
       }
     }
-    const postWatcherStopPromise = this.#stopAllPostTurnWatchers();
+    const postWatcherStopPromise = Promise.allSettled([
+      this.#stopAllPostTurnWatchers(),
+      this.#stopAllPostTurnEvolveWatchers(),
+    ]);
 
     // 2. Stop event ingestion and drain all active in-flight event handlers.
     if (this.supervisor) {
@@ -339,11 +363,13 @@ export class FeishuBridge {
     // 4. Wait for post-turn watchers and active runs (including any spawned during drain) to finish.
     await postWatcherStopPromise;
     await this.#stopAllPostTurnWatchers();
+    await this.#stopAllPostTurnEvolveWatchers();
     for (const run of this.activeRuns.values()) {
       run.queuedPrompt = null;
       run.stoppedByUser = true;
       run.abortController.abort();
       void run.watcher?.stop({ abort: true });
+      void run.evolveWatcher?.stop({ abort: true });
       if (run.completionPromise && !runWaits.includes(run.completionPromise)) {
         runWaits.push(run.completionPromise.catch(() => {}));
       }
@@ -480,6 +506,34 @@ export class FeishuBridge {
     await Promise.allSettled(entries.map((e) => e.stop({ abort: true }).catch(() => {})));
   }
 
+  async #stopPostTurnEvolveWatcher(runId) {
+    if (!runId) return;
+    const entry = this.postTurnEvolveWatchers.get(runId);
+    if (!entry) return;
+    this.postTurnEvolveWatchers.delete(runId);
+    await entry.stop({ abort: true }).catch(() => {});
+  }
+
+  async #stopPostTurnEvolveWatchersForScope(scopeKey) {
+    const matches = [];
+    for (const [rid, entry] of this.postTurnEvolveWatchers.entries()) {
+      if (entry.scopeKey === scopeKey) {
+        this.postTurnEvolveWatchers.delete(rid);
+        matches.push(entry);
+      }
+    }
+    if (matches.length > 0) {
+      await Promise.allSettled(matches.map((e) => e.stop({ abort: true }).catch(() => {})));
+    }
+    return matches.length;
+  }
+
+  async #stopAllPostTurnEvolveWatchers() {
+    const entries = [...this.postTurnEvolveWatchers.values()];
+    this.postTurnEvolveWatchers.clear();
+    await Promise.allSettled(entries.map((e) => e.stop({ abort: true }).catch(() => {})));
+  }
+
   #eventScopeKey(event) {
     if (!event || !event.chat_id || !event.sender_id) return "";
     return buildScopeKey({
@@ -491,10 +545,22 @@ export class FeishuBridge {
     });
   }
 
+  #currentIngressHead() {
+    return Math.max(
+      this.eventIngressCounter,
+      this.supervisor?.getLatestIngestSeq?.() || 0
+    );
+  }
+
   /**
    * Entry point for every incoming `im.message.receive_v1` event.
    */
-  async handleIncomingEvent(event, { ingestSeq = 0 } = {}) {
+  async handleIncomingEvent(event, { ingestSeq = 0, ingressAt = 0 } = {}) {
+    const receivedAt = ingressAt > 0 ? ingressAt : this.now();
+    const eventSeq = ingestSeq > 0 ? ingestSeq : ++this.eventIngressCounter;
+    if (eventSeq > this.eventIngressCounter) {
+      this.eventIngressCounter = eventSeq;
+    }
     if (this.stopped) {
       return { handled: false, reason: "bridge_stopping" };
     }
@@ -547,7 +613,10 @@ export class FeishuBridge {
           return;
         }
         try {
-          await this.#dispatchCommand(scopeKey, event, parsed, myEpoch);
+          await this.#dispatchCommand(scopeKey, event, parsed, myEpoch, {
+            ingressAt: receivedAt,
+            ingressEventSeq: eventSeq,
+          });
           this.state.completeMessage(event.message_id, "done");
         } catch (err) {
           this.state.completeMessage(event.message_id, "error");
@@ -573,7 +642,13 @@ export class FeishuBridge {
     return { handled: true, command: parsed.type };
   }
 
-  async #dispatchCommand(scopeKey, event, parsed, stopEpoch) {
+  async #dispatchCommand(
+    scopeKey,
+    event,
+    parsed,
+    stopEpoch,
+    { ingressAt = this.now(), ingressEventSeq = this.eventIngressCounter } = {}
+  ) {
     const chatId = event.chat_id;
 
     switch (parsed.type) {
@@ -608,7 +683,7 @@ export class FeishuBridge {
         return;
 
       case "new":
-        await this.#handleNew(scopeKey, event, parsed, stopEpoch);
+        await this.#handleNew(scopeKey, event, parsed, stopEpoch, { ingressAt, ingressEventSeq });
         return;
 
       case "resume":
@@ -617,6 +692,10 @@ export class FeishuBridge {
         } else {
           await this.#handleResumeSelect(scopeKey, event, parsed.target);
         }
+        return;
+
+      case "evolve":
+        await this.#handleEvolve(scopeKey, event, parsed, stopEpoch, { ingressAt, ingressEventSeq });
         return;
 
       case "message":
@@ -660,19 +739,31 @@ export class FeishuBridge {
       run.stoppedByUser = true;
       run.abortController.abort();
       void run.watcher?.stop({ abort: true });
+      void run.evolveWatcher?.stop({ abort: true });
     }
 
     // Trigger post-turn watcher aborts synchronously BEFORE any await!
     const postWatchersPromise = this.#stopPostTurnWatchersForScope(scopeKey);
+    const postEvolveWatchersPromise = this.#stopPostTurnEvolveWatchersForScope(scopeKey);
     const scope = this.state.getScope(scopeKey, this.config.defaultCwd);
     const activePostPromise = scope.activeConversationId
       ? this.#stopPostTurnWatcher(scope.activeConversationId)
       : Promise.resolve();
-    const [stoppedWatchers] = await Promise.all([postWatchersPromise, activePostPromise]);
+    const activeEvolvePostPromise = scope.activeEvolveRunId
+      ? this.#stopPostTurnEvolveWatcher(scope.activeEvolveRunId)
+      : Promise.resolve();
+    const [stoppedWatchers, stoppedEvolveWatchers] = await Promise.all([
+      postWatchersPromise,
+      postEvolveWatchersPromise,
+      activePostPromise,
+      activeEvolvePostPromise,
+    ]);
+
+    const evolveHint = this.#buildActiveEvolveStopHint(scopeKey, event);
 
     if (!run) {
       const hadPending = (this.scopePendingCount.get(scopeKey) || 0) > 0 || purgedFromSupervisor > 0;
-      if (hadPending || stoppedWatchers > 0 || wasArmed) {
+      if (hadPending || stoppedWatchers > 0 || stoppedEvolveWatchers > 0 || wasArmed) {
         await this.#sendNoticeSafe(event.chat_id, {
           title: "🛑 Cancelled Pending Operation",
           template: "grey",
@@ -680,7 +771,8 @@ export class FeishuBridge {
             ? "Cancelled the pending launch before it started."
             : wasArmed
               ? "Disarmed pending `/new` session."
-              : "Stopped background Swarm board monitoring.",
+              : "Stopped background Swarm / Evolution monitoring.",
+          hint: evolveHint,
         });
         return;
       }
@@ -688,6 +780,7 @@ export class FeishuBridge {
         title: "ℹ️ Nothing Running",
         template: "grey",
         body: "There is no active Swarm turn to stop in this session.",
+        hint: evolveHint,
       });
       return;
     }
@@ -698,6 +791,7 @@ export class FeishuBridge {
       body: hadQueued
         ? "Sent stop signal to the active process group and cleared the queued follow-up. The conversation remains resumable."
         : "Sent stop signal to the active process group. The conversation remains resumable.",
+      hint: evolveHint,
     });
   }
 
@@ -802,6 +896,23 @@ export class FeishuBridge {
       : tracked?.status || "idle";
     const elapsedSec = run ? Math.floor((this.now() - run.startedAt) / 1000) : 0;
 
+    let evolveSnap = run?.evolveSnapshot || null;
+    if (!evolveSnap && scope.activeEvolveRunId && this.#isEvolveRunVisibleToScope(scope.activeEvolveRunId, scopeKey, event)) {
+      const evoRepo = scope.activeEvolveRepo || run?.cwd || tracked?.cwd || scope.activeCwd || this.config.defaultCwd;
+      const evoRead = readEvolveRunPublic(this.config.evolveStateDir, evoRepo, scope.activeEvolveRunId);
+      if (evoRead.ok && evoRead.snapshot) {
+        const minRev = this.state.getEvolveMinRev(scopeKey, scope.activeEvolveRunId);
+        if (minRev < 0 || evoRead.snapshot.rev >= minRev) {
+          evolveSnap = evoRead.snapshot;
+          if (evoRead.snapshot.rev > minRev) {
+            this.state.updateEvolveWatermark(scopeKey, scope.activeEvolveRunId, {
+              lastRev: evoRead.snapshot.rev,
+            });
+          }
+        }
+      }
+    }
+
     const card = buildDashboardCard({
       status: status === "idle" ? "done" : status,
       title: swarm?.swarmTitle || tracked?.title || "Active Session",
@@ -811,6 +922,7 @@ export class FeishuBridge {
       elapsedSec,
       members: swarm?.members || {},
       latestEntry: recent[0] || null,
+      evolve: evolveSnap,
       queuedCount: run?.queuedPrompt ? 1 : 0,
       permissionPrompt: run?.permissionPrompt || "",
       maxCardBytes: this.config.maxCardBytes,
@@ -1071,6 +1183,19 @@ export class FeishuBridge {
 
     // Stop any post-turn watcher left running for a previously active session in this scope.
     await this.#stopPostTurnWatchersForScope(scopeKey);
+    await this.#stopPostTurnEvolveWatchersForScope(scopeKey);
+
+    // Sync active evolve run pointer with the resumed session if it owns one; otherwise clear stale pointer.
+    if (latestTracked?.evolveRunId && this.#isEvolveRunVisibleToScope(latestTracked.evolveRunId, scopeKey, event)) {
+      const evoRec = this.state.getEvolveRun(latestTracked.evolveRunId);
+      this.state.setScopeActiveEvolve(scopeKey, {
+        runId: latestTracked.evolveRunId,
+        mode: latestTracked.evolveMode || evoRec?.mode || "evolve",
+        repo: evoRec?.repo || sessionCwd,
+      });
+    } else {
+      this.state.clearScopeActiveEvolve(scopeKey);
+    }
 
     const card = buildDashboardCard({
       status: "done",
@@ -1087,7 +1212,13 @@ export class FeishuBridge {
     await this.lark.sendCard({ chatId: event.chat_id, card });
   }
 
-  async #handleNew(scopeKey, event, parsed, stopEpoch) {
+  async #handleNew(
+    scopeKey,
+    event,
+    parsed,
+    stopEpoch,
+    { ingressAt = this.now(), ingressEventSeq = this.eventIngressCounter } = {}
+  ) {
     if (parsed.cwdError) {
       await this.#sendNoticeSafe(event.chat_id, {
         title: "❌ Invalid `--cwd` Option",
@@ -1148,6 +1279,15 @@ export class FeishuBridge {
       return;
     }
 
+    if (parsed.evolve) {
+      await this.#handleEvolve(scopeKey, event, parsed.evolve, stopEpoch, {
+        cwdOverride: targetCwd,
+        ingressAt,
+        ingressEventSeq,
+      });
+      return;
+    }
+
     if ((this.scopeStopEpoch.get(scopeKey) || 0) !== stopEpoch) {
       return;
     }
@@ -1164,7 +1304,9 @@ export class FeishuBridge {
     }
 
     const prevCid = scope.activeConversationId;
+    await this.#stopPostTurnEvolveWatchersForScope(scopeKey);
     this.state.clearScopeActiveSession(scopeKey);
+    this.state.clearScopeActiveEvolve(scopeKey);
     this.state.clearArmed(scopeKey);
 
     const prompt = buildFreshSessionPrompt(parsed.task, {
@@ -1243,7 +1385,9 @@ export class FeishuBridge {
         return;
       }
       const prevCid = scope.activeConversationId;
+      await this.#stopPostTurnEvolveWatchersForScope(scopeKey);
       this.state.clearScopeActiveSession(scopeKey);
+      this.state.clearScopeActiveEvolve(scopeKey);
       this.state.clearArmed(scopeKey);
       const prompt = buildFreshSessionPrompt(parsed.text, {
         autoSwarmPrefix: this.config.autoSwarmPrefix,
@@ -1263,7 +1407,21 @@ export class FeishuBridge {
 
     if (scope.activeConversationId) {
       const session = this.state.getSession(scope.activeConversationId);
-      const targetCwd = scope.activeCwd || session?.cwd || this.config.defaultCwd;
+      let targetCwd = scope.activeCwd || session?.cwd || this.config.defaultCwd;
+      let evolveContext = null;
+      const candidateRunId = session?.evolveRunId || "";
+      if (candidateRunId && this.#isEvolveRunVisibleToScope(candidateRunId, scopeKey, event)) {
+        const evoRec = this.state.getEvolveRun(candidateRunId);
+        if (!(evoRec?.stoppedByUser && !evoRec?.pendingInit)) {
+          const pinnedRepo = evoRec?.repo || scope.activeEvolveRepo || targetCwd;
+          targetCwd = pinnedRepo;
+          evolveContext = {
+            runId: candidateRunId,
+            mode: session.evolveMode || evoRec?.mode || scope.activeEvolveMode || "evolve",
+            repo: pinnedRepo,
+          };
+        }
+      }
       await this.#launchTurn({
         scopeKey,
         event,
@@ -1272,6 +1430,7 @@ export class FeishuBridge {
         conversationId: scope.activeConversationId,
         cwd: targetCwd,
         stopEpoch,
+        evolveContext,
       });
       return;
     }
@@ -1283,6 +1442,815 @@ export class FeishuBridge {
     });
   }
 
+  #isEvolveRunVisibleToScope(runId, scopeKey, event) {
+    if (!runId) return false;
+    const pendingRes = this.pendingEvolveReservations.get(runId);
+    if (pendingRes && pendingRes.scopeKey !== scopeKey) {
+      return false;
+    }
+    const rec = this.state.getEvolveRun(runId);
+    const ownerScopeKey = rec?.ownerScopeKey || "";
+    const chatType = event?.chat_type || "p2p";
+    if (chatType === "group") {
+      return ownerScopeKey === scopeKey;
+    }
+    if (!ownerScopeKey) {
+      // Fail closed if settled run ownership records were evicted under the cap!
+      if (this.state.hasEvolveRunsOverflowed()) {
+        return false;
+      }
+      return true;
+    }
+    return ownerScopeKey === scopeKey;
+  }
+
+  #buildActiveEvolveStopHint(scopeKey, event) {
+    const scope = this.state.getScope(scopeKey, this.config.defaultCwd);
+    const runId = scope.activeEvolveRunId;
+    if (!runId || !this.#isEvolveRunVisibleToScope(runId, scopeKey, event)) return "";
+    const rec = this.state.getEvolveRun(runId);
+    const repo = scope.activeEvolveRepo || rec?.repo || scope.activeCwd || this.config.defaultCwd;
+    const res = readEvolveRunPublic(this.config.evolveStateDir, repo, runId);
+    if (!res.ok || !res.snapshot) return "";
+    const snap = res.snapshot;
+    if (TERMINAL_EVOLVE_PHASES.has(snap.phase)) return "";
+    const cmd = snap.mode === "optimize" ? "/all-in-1-swarm-optimize" : "/all-in-1-swarm-evolve";
+    return (
+      `Evolution run \`${runId}\` is still \`${snap.phase}\`.\n` +
+      `Pause durably: \`${cmd} stop --run ${runId}\`\n` +
+      `Continue later: \`${cmd} resume --run ${runId}\``
+    );
+  }
+
+  #discoverVisibleEvolveRuns(scopeKey, event, repo) {
+    const all = discoverEvolveRuns(this.config.evolveStateDir, repo);
+    return all.filter((snap) => this.#isEvolveRunVisibleToScope(snap.runId, scopeKey, event));
+  }
+
+  /**
+   * Deliver ALL changed file paths in paginated post messages budgeted by exact double-encoded
+   * Feishu JSON envelope bytes so no path is ever silently truncated. Throws AbortError if
+   * aborted mid-pagination so callers never mark an incomplete preview as delivered.
+   */
+  async #sendEvolveOverflowPaths(chatId, runId, allFiles, { keyPrefix = "evp", signal = null } = {}) {
+    if (!Array.isArray(allFiles) || allFiles.length === 0) return;
+    // Reserve room for the worst-case pagination header (`part 9999999/9999999`).
+    const maxHeader = `**Changed Files (${allFiles.length}, part 9999999/9999999) for \`${runId}\`:**\n`;
+    const pages = [];
+    let current = [];
+
+    const splitOversizedLine = (singleLine) => {
+      if (measureFeishuPostEnvelopeBytes(`${maxHeader}${singleLine}`) <= OVERFLOW_POST_MAX_BYTES) {
+        return [singleLine];
+      }
+      const chunks = [];
+      const chars = Array.from(singleLine);
+      let start = 0;
+      while (start < chars.length) {
+        let lo = 1;
+        let hi = chars.length - start;
+        let fit = 1;
+        while (lo <= hi) {
+          const mid = Math.floor((lo + hi) / 2);
+          const slice = chars.slice(start, start + mid).join("");
+          if (measureFeishuPostEnvelopeBytes(`${maxHeader}${slice}`) <= OVERFLOW_POST_MAX_BYTES) {
+            fit = mid;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        chunks.push(chars.slice(start, start + fit).join(""));
+        start += fit;
+      }
+      return chunks;
+    };
+
+    for (const filePath of allFiles) {
+      const subLines = splitOversizedLine(`- \`${filePath}\``);
+      for (const line of subLines) {
+        const candidate =
+          current.length > 0 ? `${maxHeader}${current.join("\n")}\n${line}` : `${maxHeader}${line}`;
+        if (current.length > 0 && measureFeishuPostEnvelopeBytes(candidate) > OVERFLOW_POST_MAX_BYTES) {
+          pages.push(current);
+          current = [line];
+        } else {
+          current.push(line);
+        }
+      }
+    }
+    if (current.length > 0) {
+      pages.push(current);
+    }
+
+    const totalPages = pages.length;
+    for (let i = 0; i < totalPages; i += 1) {
+      if (this.stopped || signal?.aborted) {
+        throw Object.assign(new Error("Overflow path delivery aborted"), { name: "AbortError" });
+      }
+      const partLabel = totalPages > 1 ? `, part ${i + 1}/${totalPages}` : "";
+      const header = `**Changed Files (${allFiles.length}${partLabel}) for \`${runId}\`:**\n`;
+      const body = header + pages[i].join("\n");
+      const idemKey = `${keyPrefix}_${i + 1}`.slice(0, 50);
+      await this.lark.sendMarkdown({
+        chatId,
+        markdown: body,
+        idempotencyKey: idemKey,
+        signal,
+      });
+    }
+  }
+
+  async #sendEvolveStatusCard(chatId, snap, { idempotencyKey = "" } = {}) {
+    if (TERMINAL_EVOLVE_PHASES.has(snap.phase)) {
+      const { card, pathsTruncated, allFiles } = buildEvolveSummaryCardWithMeta(snap, {
+        maxCardBytes: this.config.maxCardBytes,
+      });
+      await this.lark.sendCard({
+        chatId,
+        card,
+        idempotencyKey: idempotencyKey || makeIdempotencyKey("evs"),
+      });
+      if (pathsTruncated && allFiles.length > 0) {
+        await this.#sendEvolveOverflowPaths(chatId, snap.runId, allFiles, {
+          keyPrefix: makeIdempotencyKey("evp").slice(0, 42),
+        });
+      }
+      return;
+    }
+    if (snap.phase === "PAUSED_DEADLOCK" || snap.phase === "WAITING_VERIFIER") {
+      const card = buildEvolveAlertCard(snap, {
+        alertType: snap.phase,
+        maxCardBytes: this.config.maxCardBytes,
+      });
+      await this.lark.sendCard({
+        chatId,
+        card,
+        idempotencyKey: idempotencyKey || makeIdempotencyKey("eva"),
+      });
+      return;
+    }
+    if (snap.completedRounds > 0) {
+      const card = buildEvolveRoundCard(snap, {
+        missedCount: 1,
+        maxCardBytes: this.config.maxCardBytes,
+      });
+      await this.lark.sendCard({
+        chatId,
+        card,
+        idempotencyKey: idempotencyKey || makeIdempotencyKey("evr"),
+      });
+      return;
+    }
+    const card = buildEvolveStartCard(snap, { maxCardBytes: this.config.maxCardBytes });
+    await this.lark.sendCard({
+      chatId,
+      card,
+      idempotencyKey: idempotencyKey || makeIdempotencyKey("evb"),
+    });
+  }
+
+  /**
+   * Resolve a target run for evolve subcommands (`status`, `resume`, `stop`, `apply`).
+   * Enforces cross-scope ownership and fails closed on ambiguity for mutating subcommands.
+   */
+  #resolveEvolveTarget(scopeKey, event, { requestedRunId, repo, allowFallbackDiscovery = false }) {
+    const scope = this.state.getScope(scopeKey, this.config.defaultCwd);
+    const effectiveRepo = repo || scope.activeEvolveRepo || scope.activeCwd || this.config.defaultCwd;
+
+    if (requestedRunId) {
+      if (!this.#isEvolveRunVisibleToScope(requestedRunId, scopeKey, event)) {
+        return { ok: false, reason: "not_accessible", runId: requestedRunId, repo: effectiveRepo };
+      }
+      const rec = this.state.getEvolveRun(requestedRunId);
+      const runRepo = rec?.repo || effectiveRepo;
+      const readRes = readEvolveRunPublic(this.config.evolveStateDir, runRepo, requestedRunId);
+      return {
+        ok: true,
+        runId: requestedRunId,
+        repo: runRepo,
+        record: rec,
+        readRes,
+      };
+    }
+
+    if (scope.activeEvolveRunId && this.#isEvolveRunVisibleToScope(scope.activeEvolveRunId, scopeKey, event)) {
+      const rec = this.state.getEvolveRun(scope.activeEvolveRunId);
+      const runRepo = scope.activeEvolveRepo || rec?.repo || effectiveRepo;
+      const readRes = readEvolveRunPublic(this.config.evolveStateDir, runRepo, scope.activeEvolveRunId);
+      return {
+        ok: true,
+        runId: scope.activeEvolveRunId,
+        repo: runRepo,
+        record: rec,
+        readRes,
+      };
+    }
+
+    const visible = this.#discoverVisibleEvolveRuns(scopeKey, event, effectiveRepo);
+    if (visible.length === 0) {
+      return { ok: false, reason: "not_found", runs: [], repo: effectiveRepo };
+    }
+    if (visible.length === 1 && allowFallbackDiscovery) {
+      const only = visible[0];
+      return {
+        ok: true,
+        runId: only.runId,
+        repo: effectiveRepo,
+        record: this.state.getEvolveRun(only.runId),
+        readRes: { ok: true, pending: false, integrityError: null, snapshot: only },
+      };
+    }
+    return {
+      ok: false,
+      reason: visible.length > 1 ? "ambiguous" : "explicit_required",
+      runs: visible,
+      repo: effectiveRepo,
+    };
+  }
+
+  async #handleEvolve(
+    scopeKey,
+    event,
+    parsed,
+    stopEpoch,
+    { cwdOverride = "", ingressAt = this.now(), ingressEventSeq = this.eventIngressCounter } = {}
+  ) {
+    const chatId = event.chat_id;
+    const cmd = parsed.mode === "optimize" ? "/all-in-1-swarm-optimize" : "/all-in-1-swarm-evolve";
+
+    if (parsed.error) {
+      await this.#sendNoticeSafe(chatId, {
+        title: "❌ Invalid Command Options",
+        template: "red",
+        body: parsed.error,
+      });
+      return;
+    }
+
+    const scope = this.state.getScope(scopeKey, this.config.defaultCwd);
+    const armed = this.state.isScopeArmed(scopeKey);
+    const targetRepo =
+      cwdOverride ||
+      (parsed.subcommand === "start" && armed && scope.armedCwd) ||
+      scope.activeCwd ||
+      this.config.defaultCwd;
+
+    if (parsed.subcommand === "help") {
+      const activeLine =
+        scope.activeEvolveRunId && this.#isEvolveRunVisibleToScope(scope.activeEvolveRunId, scopeKey, event)
+          ? `\n**Active Run in this chat:** \`${scope.activeEvolveRunId}\` (${scope.activeEvolveMode || "evolve"})`
+          : "";
+      await this.#sendNoticeSafe(chatId, {
+        title: `🧬 ${cmd}`,
+        template: "indigo",
+        body:
+          `- \`${cmd} <goal>\` — Start batched interview → live round scores → best pick\n` +
+          `- \`${cmd} status [--run ID]\` — Instant score progression card\n` +
+          `- \`${cmd} resume [--run ID] [clarification]\` — Resume or resolve deadlock\n` +
+          `- \`${cmd} stop [--run ID]\` — Durably pause a run\n` +
+          `- \`${cmd} apply [--run ID]\` — Review best pick digest & confirm apply` +
+          activeLine,
+        hint: "During an interview, reply directly in plain text. Active run ID is tracked automatically per chat.",
+      });
+      return;
+    }
+
+    // `status` is read-only and non-blocking (works even while a turn is running!).
+    if (parsed.subcommand === "status") {
+      const resolved = this.#resolveEvolveTarget(scopeKey, event, {
+        requestedRunId: parsed.runId,
+        repo: cwdOverride || "",
+        allowFallbackDiscovery: true,
+      });
+      if (!resolved.ok) {
+        if (resolved.reason === "not_accessible") {
+          await this.#sendNoticeSafe(chatId, {
+            title: "🚫 Run Not Accessible",
+            template: "red",
+            body: `Run \`${resolved.runId}\` belongs to a different chat scope.`,
+          });
+          return;
+        }
+        if (resolved.reason === "ambiguous") {
+          const card = buildEvolveRunPickerCard(resolved.runs, {
+            mode: parsed.mode,
+            action: "status",
+            maxCardBytes: this.config.maxCardBytes,
+          });
+          await this.lark.sendCard({ chatId, card });
+          return;
+        }
+        await this.#sendNoticeSafe(chatId, {
+          title: "ℹ️ No Evolution Run Found",
+          template: "grey",
+          body: `No active or completed evolution run found in \`${basename(targetRepo)}\`.\nStart one with \`${cmd} <your goal>\`.`,
+        });
+        return;
+      }
+
+      if (resolved.readRes.pending) {
+        if (resolved.record?.pendingInit) {
+          await this.#sendNoticeSafe(chatId, {
+            title: "🧬 Interview In Progress",
+            template: "wathet",
+            body: `Run \`${resolved.runId}\` is reserved and awaiting interview completion / \`init\`.\nReply in plain text to answer any pending interview questions.`,
+          });
+        } else {
+          await this.#sendNoticeSafe(chatId, {
+            title: "ℹ️ No Evolution Run Found",
+            template: "grey",
+            body: `Run \`${resolved.runId}\` was not found in \`${basename(targetRepo)}\`.\nStart a new run with \`${cmd} <your goal>\`.`,
+          });
+        }
+        return;
+      }
+      if (!resolved.readRes.ok || !resolved.readRes.snapshot) {
+        await this.#sendNoticeSafe(chatId, {
+          title: "⚠️ Run State Unavailable",
+          template: "orange",
+          body: resolved.readRes.integrityError || `Could not read public state for \`${resolved.runId}\`.`,
+        });
+        return;
+      }
+      const minRev = this.state.getEvolveMinRev(scopeKey, resolved.runId);
+      if (minRev >= 0 && resolved.readRes.snapshot.rev < minRev) {
+        await this.#sendNoticeSafe(chatId, {
+          title: "⚠️ Run State Integrity Warning",
+          template: "orange",
+          body: `Detected a state revision rollback for \`${resolved.runId}\`. Refusing to display unverified state.`,
+        });
+        return;
+      }
+      if (resolved.readRes.snapshot.rev > minRev) {
+        this.state.updateEvolveWatermark(scopeKey, resolved.runId, {
+          lastRev: resolved.readRes.snapshot.rev,
+        });
+      }
+      await this.#sendEvolveStatusCard(chatId, resolved.readRes.snapshot);
+      return;
+    }
+
+    // Mutating subcommands (`stop`, `resume`, `apply`, `start`) check busy state first.
+    if (this.activeRuns.has(scopeKey)) {
+      if (parsed.subcommand === "stop") {
+        await this.#sendNoticeSafe(chatId, {
+          title: "⚠️ Active Turn Running",
+          template: "orange",
+          body:
+            `A turn is currently running in this chat. Send standalone \`/stop\` first to abort the active turn immediately, ` +
+            `then send \`${cmd} stop${parsed.runId ? ` --run ${parsed.runId}` : ""}\` to pause the durable engine run.`,
+        });
+        return;
+      }
+      await this.#sendNoticeSafe(chatId, {
+        title: "⏳ Session Busy",
+        template: "orange",
+        body: "A turn is currently running in this chat. Wait for completion or send `/stop` first.",
+      });
+      return;
+    }
+
+    if ((this.scopeStopEpoch.get(scopeKey) || 0) !== stopEpoch) {
+      return;
+    }
+
+    if (parsed.subcommand === "stop" || parsed.subcommand === "resume" || parsed.subcommand === "apply") {
+      const resolved = this.#resolveEvolveTarget(scopeKey, event, {
+        requestedRunId: parsed.runId,
+        repo: cwdOverride || "",
+        allowFallbackDiscovery: false,
+      });
+      if (!resolved.ok) {
+        if (resolved.reason === "not_accessible") {
+          await this.#sendNoticeSafe(chatId, {
+            title: "🚫 Run Not Accessible",
+            template: "red",
+            body: `Run \`${resolved.runId}\` belongs to a different chat scope.`,
+          });
+          return;
+        }
+        if (resolved.runs?.length > 0) {
+          const card = buildEvolveRunPickerCard(resolved.runs, {
+            mode: parsed.mode,
+            action: parsed.subcommand,
+            maxCardBytes: this.config.maxCardBytes,
+          });
+          await this.lark.sendCard({ chatId, card });
+          return;
+        }
+        await this.#sendNoticeSafe(chatId, {
+          title: "ℹ️ Run ID Required",
+          template: "orange",
+          body: `No active run is tracked in this chat. Specify \`${cmd} ${parsed.subcommand} --run <id>\`.`,
+        });
+        return;
+      }
+
+      if (resolved.readRes.pending) {
+        if (parsed.subcommand === "stop" && resolved.record?.pendingInit) {
+          this.state.registerEvolveRun(resolved.runId, {
+            pendingInit: false,
+            stoppedByUser: true,
+            status: "stopped",
+          });
+          if (scope.activeEvolveRunId === resolved.runId) {
+            this.state.clearScopeActiveEvolve(scopeKey);
+          }
+          const recCid = resolved.record.conversationId || "";
+          if (recCid) {
+            const sess = this.state.getSession(recCid);
+            if (sess && sess.evolveRunId === resolved.runId) {
+              this.state.upsertSession(recCid, { evolveRunId: "", evolveMode: "" });
+            }
+            if (scope.activeConversationId === recCid) {
+              this.state.clearScopeActiveSession(scopeKey);
+            }
+          }
+          await this.#sendNoticeSafe(chatId, {
+            title: "🛑 Cancelled Pending Interview",
+            template: "grey",
+            body: `Cancelled uninitialized run \`${resolved.runId}\` before \`init\`.`,
+          });
+          return;
+        }
+        await this.#sendNoticeSafe(chatId, {
+          title: "ℹ️ Evolution Run Not Found",
+          template: "orange",
+          body: `Run \`${resolved.runId}\` does not exist on disk yet. Start or initialize it before running \`${parsed.subcommand}\`.`,
+        });
+        return;
+      }
+      if (!resolved.readRes.ok || !resolved.readRes.snapshot) {
+        await this.#sendNoticeSafe(chatId, {
+          title: "⚠️ Run State Unavailable",
+          template: "orange",
+          body: resolved.readRes.integrityError || `Could not validate public state for \`${resolved.runId}\`.`,
+        });
+        return;
+      }
+
+      const snap = resolved.readRes.snapshot;
+      const minRev = this.state.getEvolveMinRev(scopeKey, resolved.runId);
+      if (minRev >= 0 && snap.rev < minRev) {
+        await this.#sendNoticeSafe(chatId, {
+          title: "⚠️ Run State Integrity Warning",
+          template: "orange",
+          body: `Detected a state revision rollback for \`${resolved.runId}\`. Refusing to run \`${parsed.subcommand}\` on unverified state.`,
+        });
+        return;
+      }
+      if (snap.mode !== parsed.mode) {
+        const rightCmd = snap.mode === "optimize" ? "/all-in-1-swarm-optimize" : "/all-in-1-swarm-evolve";
+        await this.#sendNoticeSafe(chatId, {
+          title: "⚠️ Mode Mismatch",
+          template: "orange",
+          body: `Run \`${resolved.runId}\` uses mode \`${snap.mode}\`. Use:\n\`${rightCmd} ${parsed.subcommand} --run ${resolved.runId}\``,
+        });
+        return;
+      }
+
+      // Guard against silent interrupted-apply completion on `resume`.
+      if (parsed.subcommand === "resume" && snap.phase === "RELEASE_READY" && snap.hasPendingApplyJournal) {
+        await this.#sendNoticeSafe(chatId, {
+          title: "⚠️ Interrupted Apply Recovery Required",
+          template: "orange",
+          body:
+            `Run \`${resolved.runId}\` has a pending apply journal in \`RELEASE_READY\`.\n` +
+            `To prevent silent repository modification, confirm apply explicitly with:\n` +
+            `\`${cmd} apply --run ${resolved.runId}\``,
+        });
+        return;
+      }
+
+      if (parsed.subcommand === "apply") {
+        if (snap.phase === "APPLIED") {
+          // Persist monotonic lastRev floor and applied status BEFORE network delivery so a
+          // card send failure/timeout cannot leave lastRev stale against a rollback to RELEASE_READY.
+          this.state.updateEvolveWatermark(scopeKey, resolved.runId, {
+            lastRev: snap.rev,
+          });
+          this.state.updateExistingEvolveRun(resolved.runId, {
+            mode: snap.mode,
+            pendingInit: false,
+            status: "applied",
+            lastRev: snap.rev,
+          });
+          await this.#sendEvolveStatusCard(chatId, snap);
+          this.state.updateEvolveWatermark(scopeKey, resolved.runId, {
+            lastPhaseNotified: "APPLIED",
+            lastRev: snap.rev,
+          });
+          return;
+        }
+        if (snap.phase !== "RELEASE_READY") {
+          await this.#sendNoticeSafe(chatId, {
+            title: "⚠️ Run Not Release Ready",
+            template: "orange",
+            body: `Run \`${resolved.runId}\` is currently in phase \`${snap.phase}\` and cannot be applied yet.`,
+          });
+          return;
+        }
+        if (snap.phase === "RELEASE_READY" && (!snap.finalist?.manifestVerified || !snap.finalist?.contentSha256)) {
+          await this.#sendNoticeSafe(chatId, {
+            title: "🚫 Bundle Verification Failed",
+            template: "red",
+            body: `Finalist bundle for \`${resolved.runId}\` failed manifest integrity verification. Refusing to invoke \`apply\`.`,
+          });
+          return;
+        }
+        // Preview-first gate: require that THIS exact verified content_sha256 (+ full path list)
+        // has already been delivered in Feishu BEFORE this `apply` message arrived!
+        if (snap.phase === "RELEASE_READY") {
+          const wm = this.state.getEvolveWatermark(scopeKey, resolved.runId);
+          const previewKey = `${scopeKey}:${resolved.runId}`;
+          const previewEventSeq = this.verifiedPreviewEventSeq.get(previewKey) || 0;
+          const alreadyPreviewed =
+            wm?.lastVerifiedPreviewBundle === snap.finalist.contentSha256 &&
+            (wm?.lastVerifiedPreviewBundleAt || 0) > 0;
+          if (!alreadyPreviewed) {
+            await this.#sendEvolveStatusCard(chatId, snap);
+            this.verifiedPreviewEventSeq.set(previewKey, this.#currentIngressHead());
+            this.state.updateEvolveWatermark(scopeKey, resolved.runId, {
+              lastPhaseNotified: "RELEASE_READY",
+              lastVerifiedPreviewBundle: snap.finalist.contentSha256,
+              lastVerifiedPreviewBundleAt: this.now(),
+              lastRev: snap.rev,
+            });
+            return;
+          }
+          const sentBeforePreview =
+            previewEventSeq > 0
+              ? ingressEventSeq <= previewEventSeq
+              : ingressAt <= wm.lastVerifiedPreviewBundleAt;
+          if (sentBeforePreview) {
+            await this.#sendNoticeSafe(chatId, {
+              title: "⚠️ Review Preview First",
+              template: "orange",
+              body:
+                `This \`apply\` message was sent before the Best Pick preview card finished delivering.\n` +
+                `Review the digest and changed paths above, then send:\n\`${cmd} apply --run ${resolved.runId}\``,
+            });
+            return;
+          }
+        }
+      }
+
+      const wsCheck = revalidateWorkspaceForSpawn(resolved.repo, this.config);
+      if (!wsCheck.ok) {
+        await this.#sendNoticeSafe(chatId, {
+          title: "🚫 Workspace Validation Failed",
+          template: "red",
+          body: wsCheck.error,
+        });
+        return;
+      }
+
+      const runMode = snap.mode;
+      const needsProtectedSlot = !resolved.record || parsed.subcommand === "resume";
+      if (
+        needsProtectedSlot &&
+        !this.state.canAcceptNewEvolveRun(resolved.runId, {
+          reservedCount: this.pendingEvolveReservations.size,
+        })
+      ) {
+        await this.#sendNoticeSafe(chatId, {
+          title: "⚠️ Active Run Capacity Reached",
+          template: "orange",
+          body: "The bridge has reached its 500-run active/pending capacity. Stop or finish an existing run before resuming or claiming another run.",
+        });
+        return;
+      }
+
+      const nextStatus =
+        parsed.subcommand === "resume"
+          ? "active"
+          : TERMINAL_EVOLVE_PHASES.has(snap.phase)
+            ? snap.phase.toLowerCase()
+            : "active";
+
+      // Hold in-flight reservation in memory until preSpawnCheck passes (zero premature StateStore
+      // mutation or eviction if cancelled during watcher teardown or dashboard open!).
+      this.pendingEvolveReservations.set(resolved.runId, {
+        scopeKey,
+        repo: wsCheck.path,
+        mode: runMode,
+      });
+      const releaseMutationReservation = () => {
+        this.pendingEvolveReservations.delete(resolved.runId);
+      };
+      const commitMutationReservation = () => {
+        this.pendingEvolveReservations.delete(resolved.runId);
+        // Re-verify durable public state & monotonic lastRev floor right before spawning!
+        const fresh = readEvolveRunPublic(this.config.evolveStateDir, wsCheck.path, resolved.runId);
+        if (!fresh.ok || !fresh.snapshot) {
+          throw new Error(fresh.integrityError || `Run state unavailable for ${resolved.runId}.`);
+        }
+        const liveMinRev = this.state.getEvolveMinRev(scopeKey, resolved.runId);
+        if (liveMinRev >= 0 && fresh.snapshot.rev < liveMinRev) {
+          throw new Error(`State revision rollback detected for ${resolved.runId}.`);
+        }
+        if (parsed.subcommand === "apply") {
+          const liveWm = this.state.getEvolveWatermark(scopeKey, resolved.runId);
+          const previewKey = `${scopeKey}:${resolved.runId}`;
+          const livePreviewEventSeq = this.verifiedPreviewEventSeq.get(previewKey) || 0;
+          const liveSentBeforePreview =
+            livePreviewEventSeq > 0
+              ? ingressEventSeq <= livePreviewEventSeq
+              : ingressAt <= (liveWm?.lastVerifiedPreviewBundleAt || 0);
+          if (
+            fresh.snapshot.phase !== "RELEASE_READY" ||
+            !fresh.snapshot.finalist?.manifestVerified ||
+            fresh.snapshot.finalist.contentSha256 !== snap.finalist?.contentSha256 ||
+            liveWm?.lastVerifiedPreviewBundle !== fresh.snapshot.finalist.contentSha256 ||
+            (liveWm?.lastVerifiedPreviewBundleAt || 0) <= 0 ||
+            liveSentBeforePreview
+          ) {
+            throw new Error(`Verified RELEASE_READY bundle changed or is no longer previewed for ${resolved.runId}.`);
+          }
+        }
+        this.state.commitEvolveReservationAtomic(
+          scopeKey,
+          resolved.runId,
+          {
+            mode: runMode,
+            ownerScopeKey: resolved.record?.ownerScopeKey || scopeKey,
+            ownerOpenId: resolved.record?.ownerOpenId || event.sender_id,
+            ownerChatType: resolved.record?.ownerChatType || event.chat_type || "p2p",
+            repo: wsCheck.path,
+            pendingInit: false,
+            status: nextStatus,
+            stoppedByUser: parsed.subcommand === "stop",
+          },
+          { clearSession: false, checkCapacity: needsProtectedSlot }
+        );
+      };
+
+      try {
+        if (parsed.subcommand === "stop") {
+          await this.#stopPostTurnEvolveWatcher(resolved.runId);
+        }
+
+        const promptParts = [`${cmd} ${parsed.subcommand} --run ${resolved.runId}`];
+        if (parsed.args) promptParts.push(parsed.args);
+        if (parsed.subcommand === "resume") {
+          promptParts.push(
+            `\n\n[Feishu guard: pass "noApplyRecovery": true in the JSON input to all-in-1-swarm-evolve resume so interrupted applies require explicit apply.]`
+          );
+        } else if (parsed.subcommand === "apply" && snap.finalist?.contentSha256) {
+          promptParts.push(
+            `\n\n[Feishu guard: the user already reviewed the Best Pick card (content_sha256 ${snap.finalist.contentSha256} and changed paths) and explicitly confirmed apply via this command. Recheck RELEASE_READY for this exact bundle and invoke all-in-1-swarm-evolve apply in this turn.]`
+          );
+        }
+        const prompt = promptParts.join(" ");
+
+        // Continue existing conversation if it belongs to this scope and matches this run.
+        let reuseCid = "";
+        const recCid = resolved.record?.conversationId || "";
+        if (recCid) {
+          const sess = this.state.getSession(recCid);
+          if (!sess?.ownerScopeKey || sess.ownerScopeKey === scopeKey) {
+            reuseCid = recCid;
+          }
+        }
+
+        await this.#launchTurn({
+          scopeKey,
+          event,
+          prompt,
+          displayTitle: `${cmd} ${parsed.subcommand} (${resolved.runId.slice(0, 12)})`,
+          conversationId: reuseCid,
+          cwd: wsCheck.path,
+          stopEpoch,
+          evolveContext: {
+            runId: resolved.runId,
+            mode: runMode,
+            repo: wsCheck.path,
+            isResume: parsed.subcommand === "resume",
+            resumeStartRev: snap.rev,
+            commitReservation: commitMutationReservation,
+            onCancelledBeforeSpawn: releaseMutationReservation,
+            approvedBundle:
+              parsed.subcommand === "apply" && snap.finalist?.manifestVerified
+                ? snap.finalist.contentSha256
+                : "",
+          },
+        });
+      } catch (err) {
+        releaseMutationReservation();
+        throw err;
+      }
+      return;
+    }
+
+    // `start`: Pre-reserve runId, validate workspace, clear pickers/prior session, and launch!
+    const wsCheck = revalidateWorkspaceForSpawn(targetRepo, this.config);
+    if (!wsCheck.ok) {
+      await this.#sendNoticeSafe(chatId, {
+        title: "🚫 Workspace Validation Failed",
+        template: "red",
+        body: wsCheck.error,
+      });
+      return;
+    }
+
+    const prefix = parsed.mode === "optimize" ? "opt" : "evo";
+    const runId = parsed.runId || `${prefix}-${randomBytes(6).toString("hex")}`;
+    if (
+      !this.state.canAcceptNewEvolveRun(runId, {
+        reservedCount: this.pendingEvolveReservations.size,
+      })
+    ) {
+      await this.#sendNoticeSafe(chatId, {
+        title: "⚠️ Active Run Capacity Reached",
+        template: "orange",
+        body: "The bridge has reached its 500-run active/pending capacity. Stop or finish an existing run before starting a new one.",
+      });
+      return;
+    }
+    const existingRec = this.state.getEvolveRun(runId);
+    const inFlightRes = this.pendingEvolveReservations.get(runId);
+    if (
+      (existingRec && existingRec.ownerScopeKey && existingRec.ownerScopeKey !== scopeKey) ||
+      (inFlightRes && inFlightRes.scopeKey !== scopeKey)
+    ) {
+      await this.#sendNoticeSafe(chatId, {
+        title: "🚫 Run ID Already In Use",
+        template: "red",
+        body: `Run ID \`${runId}\` is already owned by another chat scope.`,
+      });
+      return;
+    }
+    const existingDisk = readEvolveRunPublic(this.config.evolveStateDir, wsCheck.path, runId);
+    if (existingDisk.ok || existingDisk.integrityError) {
+      await this.#sendNoticeSafe(chatId, {
+        title: "⚠️ Run ID Already Exists",
+        template: "orange",
+        body: existingDisk.ok
+          ? `Run \`${runId}\` already exists on disk. Use \`${cmd} resume --run ${runId}\` or omit \`--run\` for a new run.`
+          : `Run ID \`${runId}\` conflicts with an unreadable or invalid directory on disk. Choose another \`--run\` ID.`,
+      });
+      return;
+    }
+
+    const prevCid = scope.activeConversationId;
+    // Hold in-flight reservation in memory BEFORE any await (blocks concurrent same-ID starts across
+    // scopes with ZERO StateStore mutation or eviction until launch commits after dashboard open!).
+    this.pendingEvolveReservations.set(runId, { scopeKey, repo: wsCheck.path, mode: parsed.mode });
+
+    const commitReservation = () => {
+      this.pendingEvolveReservations.delete(runId);
+      this.state.commitEvolveReservationAtomic(scopeKey, runId, {
+        mode: parsed.mode,
+        ownerScopeKey: scopeKey,
+        ownerOpenId: event.sender_id,
+        ownerChatType: event.chat_type || "p2p",
+        repo: wsCheck.path,
+        conversationId: "",
+        status: "active",
+        pendingInit: true,
+        stoppedByUser: false,
+      });
+    };
+    const releaseReservation = () => {
+      this.pendingEvolveReservations.delete(runId);
+    };
+
+    try {
+      await this.#stopPostTurnEvolveWatchersForScope(scopeKey);
+      if (this.stopped || (this.scopeStopEpoch.get(scopeKey) || 0) !== stopEpoch) {
+        releaseReservation();
+        return;
+      }
+
+      const prompt =
+        `${cmd} ${parsed.args}\n\n` +
+        `[Feishu mobile session: use batched numbered interview questions with proposed defaults. ` +
+        `When ready to initialize, pass --run ${runId} to all-in-1-swarm-evolve init.]`;
+
+      await this.#launchTurn({
+        scopeKey,
+        event,
+        prompt,
+        displayTitle: `${parsed.mode === "optimize" ? "Optimize" : "Evolve"}: ${parsed.args.slice(0, 64)}`,
+        conversationId: "",
+        previousConversationIdToStop: prevCid,
+        cwd: wsCheck.path,
+        stopEpoch,
+        evolveContext: {
+          runId,
+          mode: parsed.mode,
+          repo: wsCheck.path,
+          commitReservation,
+          onCancelledBeforeSpawn: releaseReservation,
+        },
+      });
+    } catch (err) {
+      releaseReservation();
+      throw err;
+    }
+  }
+
   async #launchTurn({
     scopeKey,
     event,
@@ -1292,14 +2260,20 @@ export class FeishuBridge {
     previousConversationIdToStop = "",
     cwd,
     stopEpoch = null,
+    evolveContext = null,
   }) {
-    if (this.stopped) return;
+    if (this.stopped) {
+      evolveContext?.onCancelledBeforeSpawn?.();
+      return;
+    }
     if (stopEpoch !== null && (this.scopeStopEpoch.get(scopeKey) || 0) !== stopEpoch) {
+      evolveContext?.onCancelledBeforeSpawn?.();
       return;
     }
 
     // Synchronous single-flight checks BEFORE any await!
     if (this.activeRuns.has(scopeKey)) {
+      evolveContext?.onCancelledBeforeSpawn?.();
       await this.#sendNoticeSafe(event.chat_id, {
         title: "⏳ Session Busy",
         template: "orange",
@@ -1311,6 +2285,7 @@ export class FeishuBridge {
     if (conversationId) {
       const existingOwner = this.activeConversations.get(conversationId);
       if (existingOwner && existingOwner !== scopeKey) {
+        evolveContext?.onCancelledBeforeSpawn?.();
         await this.#sendNoticeSafe(event.chat_id, {
           title: "⏳ Session Active Elsewhere",
           template: "orange",
@@ -1320,6 +2295,7 @@ export class FeishuBridge {
       }
       const persistedSess = this.state.getSession(conversationId);
       if (persistedSess?.ownerScopeKey && persistedSess.ownerScopeKey !== scopeKey) {
+        evolveContext?.onCancelledBeforeSpawn?.();
         await this.#sendNoticeSafe(event.chat_id, {
           title: "🚫 Session Not Accessible",
           template: "red",
@@ -1331,6 +2307,7 @@ export class FeishuBridge {
 
     const wsCheck = revalidateWorkspaceForSpawn(cwd, this.config);
     if (!wsCheck.ok) {
+      evolveContext?.onCancelledBeforeSpawn?.();
       await this.#sendNoticeSafe(event.chat_id, {
         title: "🚫 Workspace Validation Failed",
         template: "red",
@@ -1383,6 +2360,10 @@ export class FeishuBridge {
       latestEntry: null,
       boardPostsInTurn: 0,
       watcher: null,
+      evolveContext: evolveContext || null,
+      evolveWatcher: null,
+      evolveSnapshot: null,
+      allowEvolveFinishDelivery: false,
       dashboard,
       completionPromise: null,
       refreshDashboard: null,
@@ -1400,6 +2381,7 @@ export class FeishuBridge {
         elapsedSec: Math.floor((this.now() - run.startedAt) / 1000),
         members: run.snapshot.members,
         latestEntry: run.latestEntry,
+        evolve: run.evolveSnapshot,
         queuedCount: run.queuedPrompt ? 1 : 0,
         permissionPrompt: status === "running" || status === "blocked" ? run.permissionPrompt : "",
         note,
@@ -1436,7 +2418,18 @@ export class FeishuBridge {
         status: "running",
         dashboardMessageId: dashboard.messageId,
         dashboardCreatedAt: dashboard.createdAt,
+        ...(run.evolveContext
+          ? {
+              evolveRunId: run.evolveContext.runId,
+              evolveMode: run.evolveContext.mode,
+            }
+          : {}),
       });
+      if (run.evolveContext?.runId) {
+        this.state.updateExistingEvolveRun(run.evolveContext.runId, {
+          conversationId: cid,
+        });
+      }
 
       const watcher = new SwarmWatcher({
         agyHome: this.config.agyHome,
@@ -1484,6 +2477,7 @@ export class FeishuBridge {
       let result = null;
       let runErr = null;
       let heartbeat = null;
+      let reservationCommitted = false;
 
       try {
         if (previousConversationIdToStop) {
@@ -1491,6 +2485,9 @@ export class FeishuBridge {
         }
         if (conversationId) {
           await this.#stopPostTurnWatcher(conversationId);
+        }
+        if (run.evolveContext?.runId) {
+          await this.#stopPostTurnEvolveWatcher(run.evolveContext.runId);
         }
 
         // Send initial Live Dashboard Card first (bounded retries).
@@ -1509,6 +2506,7 @@ export class FeishuBridge {
           (stopEpoch !== null && (this.scopeStopEpoch.get(scopeKey) || 0) !== stopEpoch);
 
         if (cancelledByStop) {
+          run.evolveContext?.onCancelledBeforeSpawn?.();
           result = {
             conversationId: run.conversationId,
             status: "STOPPED",
@@ -1524,8 +2522,60 @@ export class FeishuBridge {
           }
           run.cwd = preSpawnCheck.path;
 
+          // Commit deferred evolve reservation ONLY after dashboard opened, not cancelled, AND preSpawnCheck passed!
+          run.evolveContext?.commitReservation?.();
+          reservationCommitted = true;
+
           if (conversationId) {
             attachWatcher(conversationId);
+          }
+
+          if (run.evolveContext?.runId) {
+            const evoRunId = run.evolveContext.runId;
+            const evoRepo = run.evolveContext.repo || preSpawnCheck.path;
+            const initialEvolveWm = this.state.getEvolveWatermark(scopeKey, evoRunId);
+            const evolveWatcher = new EvolveWatcher({
+              evolveStateDir: this.config.evolveStateDir,
+              repo: evoRepo,
+              runId: evoRunId,
+              initialWatermark: initialEvolveWm,
+              pollIntervalMs: this.config.evolvePollIntervalMs,
+              allowFinishDelivery: false,
+              getMinRev: () => this.state.getEvolveMinRev(scopeKey, evoRunId),
+              now: this.now,
+              onSnapshot: (snap) => {
+                if (!isCurrentRun() || run.stoppedByUser || abortController.signal.aborted) return;
+                run.evolveSnapshot = snap;
+                const keepActiveDuringResume =
+                  run.evolveContext?.isResume &&
+                  snap.phase === "STOPPED" &&
+                  snap.rev <= (run.evolveContext.resumeStartRev ?? -1);
+                this.state.updateExistingEvolveRun(evoRunId, {
+                  mode: snap.mode,
+                  pendingInit: false,
+                  status: keepActiveDuringResume
+                    ? "active"
+                    : TERMINAL_EVOLVE_PHASES.has(snap.phase)
+                      ? snap.phase.toLowerCase()
+                      : "active",
+                });
+                run.refreshDashboard();
+              },
+              onMilestone: async (m, snap) => {
+                if (!isCurrentRun() || run.stoppedByUser || abortController.signal.aborted) return;
+                await this.#sendEvolveMilestoneCard(run, m, snap);
+              },
+              onWatermark: (wm) => {
+                if (!isCurrentRun() || run.stoppedByUser || abortController.signal.aborted) return;
+                this.state.updateEvolveWatermark(scopeKey, evoRunId, wm);
+              },
+              onError: (err) => {
+                if (err?.name === "AbortError") return;
+                this.logger("warn", `Evolve watcher error (${evoRunId.slice(0, 12)}): ${err.message}`);
+              },
+            });
+            run.evolveWatcher = evolveWatcher;
+            evolveWatcher.start();
           }
 
           heartbeat = setInterval(() => {
@@ -1545,7 +2595,21 @@ export class FeishuBridge {
             printTimeout: this.config.agyPrintTimeout,
             maxPromptBytes: this.config.maxPromptBytes,
             signal: abortController.signal,
-            env: { ...process.env, AGY_HOME: this.config.agyHome },
+            env: {
+              ...process.env,
+              AGY_HOME: this.config.agyHome,
+              EVOLVE_STATE_DIR: this.config.evolveStateDir,
+              EVOLVE_FEISHU_NO_APPLY_RECOVERY: "1",
+              ...(run.evolveContext?.approvedBundle
+                ? {
+                    EVOLVE_FEISHU_BLOCK_APPLY: "0",
+                    EVOLVE_FEISHU_APPROVED_BUNDLE: run.evolveContext.approvedBundle,
+                  }
+                : {
+                    EVOLVE_FEISHU_BLOCK_APPLY: "1",
+                    EVOLVE_FEISHU_APPROVED_BUNDLE: "",
+                  }),
+            },
             onInit: ({ conversationId: initCid }) => {
               if (!isCurrentRun()) return;
               if (initCid) attachWatcher(initCid);
@@ -1571,6 +2635,9 @@ export class FeishuBridge {
       } catch (err) {
         runErr = err;
       } finally {
+        if (!reservationCommitted) {
+          run.evolveContext?.onCancelledBeforeSpawn?.();
+        }
         if (heartbeat) clearInterval(heartbeat);
         if (run.watcher) {
           const stoppedNow = run.stoppedByUser || abortController.signal.aborted || this.stopped;
@@ -1578,6 +2645,16 @@ export class FeishuBridge {
             await run.watcher.flush({ ignoreBackoff: true }).catch(() => {});
           }
           await run.watcher.stop({ abort: stoppedNow }).catch(() => {});
+        }
+        if (run.evolveWatcher) {
+          const stoppedNow = run.stoppedByUser || abortController.signal.aborted || this.stopped;
+          if (!stoppedNow) {
+            // Flush non-finish milestones (baseline, rounds, alerts) now; finish card is flushed right after final card.
+            await run.evolveWatcher.flush({ ignoreBackoff: true }).catch(() => {});
+          }
+          if (stoppedNow) {
+            await run.evolveWatcher.stop({ abort: true }).catch(() => {});
+          }
         }
       }
 
@@ -1622,7 +2699,33 @@ export class FeishuBridge {
             ownerChatType: isFreshSession ? chatType : existingSession?.ownerChatType || chatType,
             status: finalStatus === "error" ? "error" : finalStatus === "blocked" ? "blocked" : "idle",
             lastSummary: finalResponse.slice(0, 400),
+            ...(run.evolveContext
+              ? {
+                  evolveRunId: run.evolveContext.runId,
+                  evolveMode: run.evolveContext.mode,
+                }
+              : {}),
           });
+          if (run.evolveContext?.runId) {
+            this.state.updateExistingEvolveRun(run.evolveContext.runId, {
+              conversationId: finalCid,
+            });
+          }
+        }
+      }
+
+      // If an evolve/optimize turn ended awaiting interview answers or user action, use waiting_input style!
+      let finalCardStatus = finalStatus;
+      if (finalStatus === "done" && run.evolveContext?.runId) {
+        const evoRec = this.state.getEvolveRun(run.evolveContext.runId);
+        const latestEvoSnap = run.evolveSnapshot || run.evolveWatcher?.getSnapshot?.() || null;
+        if (
+          evoRec?.pendingInit ||
+          latestEvoSnap?.phase === "PAUSED_DEADLOCK" ||
+          latestEvoSnap?.phase === "WAITING_VERIFIER" ||
+          latestEvoSnap?.phase === "RELEASE_READY"
+        ) {
+          finalCardStatus = "waiting_input";
         }
       }
 
@@ -1635,13 +2738,15 @@ export class FeishuBridge {
               ? "Action needed — adjust headless approval policy or send /stop."
               : finalStatus === "error"
                 ? "Turn ended with an error. See final card below."
-                : "Turn finished."
+                : finalCardStatus === "waiting_input"
+                  ? "Waiting for your reply or confirmation."
+                  : "Turn finished."
         )
       );
 
       // Detect actual truncation at ANY maxCardBytes (including 4096B) and separate sendCard / sendMarkdown try-catches!
       const { card: finalCard, responseTruncated } = buildFinalCardWithMeta({
-        status: finalStatus,
+        status: finalCardStatus,
         conversationId: finalCid,
         title: run.snapshot.title || run.title,
         response: finalResponse,
@@ -1684,6 +2789,38 @@ export class FeishuBridge {
         }
       }
 
+      // Now flush any terminal Evolve Summary & Best Pick card LAST so it sits right above the mobile keyboard!
+      let hasPendingEvolve = false;
+      if (run.evolveWatcher) {
+        const stoppedNow = run.stoppedByUser || abortController.signal.aborted || this.stopped;
+        if (!stoppedNow) {
+          run.evolveWatcher.setAllowFinishDelivery(true);
+          await run.evolveWatcher.flush({ ignoreBackoff: true }).catch(() => {});
+          hasPendingEvolve = run.evolveWatcher.hasPendingUndelivered();
+        }
+        await run.evolveWatcher.stop({ abort: stoppedNow }).catch(() => {});
+      }
+      // Reconcile durable status whenever a resume reservation was committed (even if agy spawn failed
+      // before onInit), respecting the monotonic lastRev floor so an unchanged STOPPED run does not
+      // stay marked "active" in a protected 500-cap slot.
+      if (reservationCommitted && run.evolveContext?.isResume && run.evolveContext?.runId) {
+        const latestRead = readEvolveRunPublic(
+          this.config.evolveStateDir,
+          run.evolveContext.repo || run.cwd,
+          run.evolveContext.runId
+        );
+        const minRev = this.state.getEvolveMinRev(scopeKey, run.evolveContext.runId);
+        if (latestRead.ok && latestRead.snapshot && (minRev < 0 || latestRead.snapshot.rev >= minRev)) {
+          this.state.updateExistingEvolveRun(run.evolveContext.runId, {
+            mode: latestRead.snapshot.mode,
+            pendingInit: false,
+            status: TERMINAL_EVOLVE_PHASES.has(latestRead.snapshot.phase)
+              ? latestRead.snapshot.phase.toLowerCase()
+              : "active",
+          });
+        }
+      }
+
       const queued = !this.stopped && !run.stoppedByUser ? run.queuedPrompt : null;
       const hasPendingBoard = Boolean(run.watcher?.hasPendingUndelivered?.());
 
@@ -1704,14 +2841,26 @@ export class FeishuBridge {
           return;
         }
         if (finalCid && !ownedElsewhere) {
+          const evoRec = run.evolveContext?.runId
+            ? this.state.getEvolveRun(run.evolveContext.runId)
+            : null;
+          const safeQueuedEvolve =
+            run.evolveContext && !evoRec?.stoppedByUser
+              ? {
+                  runId: run.evolveContext.runId,
+                  mode: run.evolveContext.mode,
+                  repo: run.evolveContext.repo,
+                }
+              : null;
           void this.#launchTurn({
             scopeKey,
             event: queued.triggerEvent,
             prompt: queued.text,
             displayTitle: run.snapshot.title || run.title,
             conversationId: finalCid,
-            cwd: run.cwd,
+            cwd: safeQueuedEvolve?.repo || run.cwd,
             stopEpoch: queued.stopEpoch,
+            evolveContext: safeQueuedEvolve,
           });
         } else {
           await this.#sendNoticeSafe(chatId, {
@@ -1742,6 +2891,30 @@ export class FeishuBridge {
             streamMode,
             initialPending: hasPendingBoard,
             targetMinSeq: run.watcher?.getMaxSeenSeq?.() || 0,
+          });
+        }
+      }
+
+      if (
+        run.evolveContext?.runId &&
+        !this.stopped &&
+        !run.stoppedByUser &&
+        finalStatus !== "stopped" &&
+        this.config.postTurnWatchMs > 0
+      ) {
+        const evoRec = this.state.getEvolveRun(run.evolveContext.runId);
+        const latestEvoSnap = run.evolveSnapshot || run.evolveWatcher?.getSnapshot?.() || null;
+        const stillActive =
+          latestEvoSnap &&
+          !PAUSED_OR_TERMINAL_EVOLVE_PHASES.has(latestEvoSnap.phase);
+        if (!evoRec?.stoppedByUser && (stillActive || hasPendingEvolve)) {
+          this.#startPostTurnEvolveWatcher({
+            scopeKey,
+            runId: run.evolveContext.runId,
+            repo: run.evolveContext.repo || run.cwd,
+            chatId,
+            chatType,
+            triggerMessageId: run.triggerMessageId,
           });
         }
       }
@@ -1849,6 +3022,200 @@ export class FeishuBridge {
 
     this.postTurnWatchers.set(conversationId, { watcher, stop, scopeKey });
     watcher.start();
+  }
+
+  /**
+   * Continue streaming evolve round progression and finish summary cards after a print
+   * turn exits if the durable evolve run is still ACTIVE/WAITING_VERIFIER.
+   */
+  #startPostTurnEvolveWatcher({
+    scopeKey,
+    runId,
+    repo,
+    chatId,
+    chatType,
+    triggerMessageId,
+  }) {
+    if (this.postTurnEvolveWatchers.has(runId)) return;
+    const initialWatermark = this.state.getEvolveWatermark(scopeKey, runId);
+    const postAbortController = new AbortController();
+    let maxTimer = null;
+
+    const watcher = new EvolveWatcher({
+      evolveStateDir: this.config.evolveStateDir,
+      repo,
+      runId,
+      initialWatermark,
+      pollIntervalMs: this.config.evolvePollIntervalMs,
+      getMinRev: () => this.state.getEvolveMinRev(scopeKey, runId),
+      now: this.now,
+      onSnapshot: (snap) => {
+        if (this.stopped || watcher.aborted || postAbortController.signal.aborted) return;
+        this.state.updateExistingEvolveRun(runId, {
+          mode: snap.mode,
+          pendingInit: false,
+          status: TERMINAL_EVOLVE_PHASES.has(snap.phase) ? snap.phase.toLowerCase() : "active",
+        });
+      },
+      onMilestone: async (m, snap) => {
+        if (this.stopped || watcher.aborted || postAbortController.signal.aborted) return;
+        await this.#sendEvolveMilestoneCard(
+          {
+            scopeKey,
+            chatId,
+            chatType,
+            triggerMessageId,
+            abortController: postAbortController,
+            get stoppedByUser() {
+              return watcher.aborted || postAbortController.signal.aborted;
+            },
+          },
+          m,
+          snap
+        );
+      },
+      onWatermark: (wm) => {
+        if (this.stopped || watcher.aborted || postAbortController.signal.aborted) return;
+        this.state.updateEvolveWatermark(scopeKey, runId, wm);
+      },
+      onDrainComplete: ({ snapshot, hasPendingUndelivered }) => {
+        if (this.stopped || watcher.aborted || hasPendingUndelivered) return;
+        if (snapshot && PAUSED_OR_TERMINAL_EVOLVE_PHASES.has(snapshot.phase)) {
+          this.#stopPostTurnEvolveWatcher(runId);
+        }
+      },
+      onError: (err) => {
+        if (err?.name === "AbortError" || watcher.aborted) return;
+        this.logger("warn", `Post-turn evolve watcher error (${runId.slice(0, 12)}): ${err.message}`);
+      },
+    });
+
+    const stop = async ({ abort = true } = {}) => {
+      if (abort) postAbortController.abort();
+      if (maxTimer) {
+        clearTimeout(maxTimer);
+        maxTimer = null;
+      }
+      await watcher.stop({ abort });
+    };
+
+    maxTimer = setTimeout(() => {
+      this.#stopPostTurnEvolveWatcher(runId);
+    }, this.config.postTurnWatchMs);
+    maxTimer.unref?.();
+
+    this.postTurnEvolveWatchers.set(runId, { watcher, stop, scopeKey });
+    watcher.start();
+  }
+
+  /**
+   * Send an evolve lifecycle milestone card with deterministic <= 50-char idempotency key.
+   * Baseline, Alert, and Final Summary go directly to `chatId` so mobile users never miss them.
+   * Round cards go directly to `chatId` in DM and in-thread in group chats (with fallback).
+   * Throws on delivery failure so EvolveWatcher holds its watermark and retries with backoff.
+   */
+  async #sendEvolveMilestoneCard(run, milestone, snap) {
+    const abortSignal = run.abortController?.signal || null;
+    if (this.stopped || run.stoppedByUser || abortSignal?.aborted) {
+      return;
+    }
+
+    const idemKey = `ev_${sha256(`${run.scopeKey}:${snap.runId}:${milestone.kind}:${milestone.key}`).slice(0, 32)}`;
+
+    if (milestone.kind === "baseline") {
+      const card = buildEvolveStartCard(snap, { maxCardBytes: this.config.maxCardBytes });
+      await this.lark.sendCard({
+        chatId: run.chatId,
+        card,
+        idempotencyKey: idemKey,
+        signal: abortSignal,
+      });
+      return;
+    }
+
+    if (milestone.kind === "alert") {
+      const card = buildEvolveAlertCard(snap, {
+        alertType: milestone.alertType || snap.phase,
+        maxCardBytes: this.config.maxCardBytes,
+      });
+      await this.lark.sendCard({
+        chatId: run.chatId,
+        card,
+        idempotencyKey: idemKey,
+        signal: abortSignal,
+      });
+      return;
+    }
+
+    if (milestone.kind === "finish") {
+      const { card, pathsTruncated, allFiles } = buildEvolveSummaryCardWithMeta(snap, {
+        maxCardBytes: this.config.maxCardBytes,
+      });
+      await this.lark.sendCard({
+        chatId: run.chatId,
+        card,
+        idempotencyKey: idemKey,
+        signal: abortSignal,
+      });
+      if (pathsTruncated && allFiles.length > 0 && !this.stopped && !run.stoppedByUser && !abortSignal?.aborted) {
+        const overflowPrefix = `ep_${sha256(`${run.scopeKey}:${snap.runId}:${milestone.key}:paths`).slice(0, 32)}`;
+        await this.#sendEvolveOverflowPaths(run.chatId, snap.runId, allFiles, {
+          keyPrefix: overflowPrefix,
+          signal: abortSignal,
+        });
+      }
+      if (snap.phase === "RELEASE_READY" && snap.finalist?.manifestVerified && snap.finalist?.contentSha256) {
+        this.verifiedPreviewEventSeq.set(`${run.scopeKey}:${snap.runId}`, this.#currentIngressHead());
+      }
+      return;
+    }
+
+    if (milestone.kind === "round") {
+      const card = buildEvolveRoundCard(snap, {
+        missedCount: milestone.missedCount || 1,
+        maxCardBytes: this.config.maxCardBytes,
+      });
+      const threadIdemKey = `ev_t_${sha256(`${run.scopeKey}:${snap.runId}:${milestone.key}:t`).slice(0, 32)}`;
+      const directIdemKey = `ev_d_${sha256(`${run.scopeKey}:${snap.runId}:${milestone.key}:d`).slice(0, 32)}`;
+      const chatMeta = this.state.getChatMeta(run.chatId);
+      const tryGroupThread =
+        run.chatType === "group" &&
+        this.config.replyInThread &&
+        chatMeta.threadSupported !== false &&
+        Boolean(run.triggerMessageId);
+
+      if (tryGroupThread) {
+        try {
+          await this.lark.replyCard({
+            messageId: run.triggerMessageId,
+            card,
+            replyInThread: true,
+            idempotencyKey: threadIdemKey,
+            signal: abortSignal,
+          });
+          return;
+        } catch (err) {
+          if (this.stopped || run.stoppedByUser || abortSignal?.aborted || err?.name === "AbortError") {
+            return;
+          }
+          if (isThreadUnsupportedError(err)) {
+            this.state.setChatThreadSupported(run.chatId, false);
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      if (this.stopped || run.stoppedByUser || abortSignal?.aborted) {
+        return;
+      }
+      await this.lark.sendCard({
+        chatId: run.chatId,
+        card,
+        idempotencyKey: directIdemKey,
+        signal: abortSignal,
+      });
+    }
   }
 
   /**

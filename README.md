@@ -74,7 +74,7 @@ The **ShinkaEvolve × GEPA × Swarm** loop uses a search archive and parent sele
 | `/all-in-1-swarm-evolve stop --run ID` | Pause the run so it can resume later. |
 | `/all-in-1-swarm-evolve apply --run ID` | Apply the exact release-ready bundle after checking for repository drift. |
 
-The same sub-intents work with `/all-in-1-swarm-optimize`. In Feishu, send the full slash command with `--run ID` on every sub-intent. Standalone `/status`, `/resume`, and `/stop` operate on the Feishu conversation. To pause a run during an active turn, send `/stop` first to abort that turn, then send `/all-in-1-swarm-evolve stop --run ID` (or the optimize equivalent) to pause the engine run.
+The same sub-intents work with `/all-in-1-swarm-optimize`. In Feishu, `feishu-bridge` supports the complete evolve/optimize lifecycle: batched multi-turn plain-text interviews, automatic active-run tracking per chat (`--run ID` optional once tracked, still honored when explicit), live per-round score progression cards (baseline → round best + delta, admitted/vetoed summary, and budget), deadlock/verifier alerts, and a final Summary & Best Pick card (`content_sha256`, changed file paths, and explicit `apply` confirmation — never auto-applied). Standalone `/status`, `/resume`, and `/stop` operate on the Feishu conversation (with `/status` showing active evolve progress). To pause a run during an active turn, send `/stop` first to abort that turn, then send `/all-in-1-swarm-evolve stop [--run ID]` (or the optimize equivalent) to pause the durable engine run.
 
 Both skills use the zero-dependency `all-in-1-swarm-evolve` CLI on Node 20 or later. The optimizer initializes it with `config.mode: "optimize"`. From the run's repository, use `all-in-1-swarm-evolve status --run ID --json` or `all-in-1-swarm-evolve report --run ID --json`. A run initialized with `--state-dir` needs the same state directory on subsequent calls. From a checkout, the entry point is `node evolve-engine/bin/all-in-1-swarm-evolve.mjs`. For setup and all subcommands, see the [interview protocol](skills/all-in-1-swarm-evolve/references/interview-protocol.md) and [engine reference](skills/all-in-1-swarm-evolve/references/algorithm-spec.md).
 
@@ -309,7 +309,7 @@ all-in-1-swarm-feishu start    # listen for Feishu IM events & stream Swarm card
 | Command | Chinese Alias | What it does |
 | :--- | :--- | :--- |
 | `/new [--cwd <path>] [task]` | `/新任务` | Start a fresh `/all-in-1-swarm` session (bare `/new` arms the next message for 10 min) |
-| `/all-in-1-swarm-evolve …` or `/all-in-1-swarm-optimize …` | — | Send a scored search request or run sub-intent to the coordinator. |
+| `/all-in-1-swarm-evolve <goal>` or `/all-in-1-swarm-optimize <goal>` | — | Start a scored search with batched interview, live per-round score cards, and Best Pick summary (`status`, `resume`, `stop`, `apply` auto-track active run; `--run ID` optional). |
 | `/resume [N \| id-prefix]` | `/继续` | Show a numbered mobile Session Picker Card (sorted by newest `.db` mtime + Swarm metadata) or switch sessions |
 | `/sessions` | `/会话` | List recent resumable sessions |
 | `/status` | `/状态` | Show active session, queue state, and live Swarm worker roster |

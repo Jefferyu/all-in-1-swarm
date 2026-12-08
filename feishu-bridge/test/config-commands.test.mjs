@@ -221,19 +221,72 @@ test("command parser handles CJK bot mentions, full-width slashes, Chinese alias
   );
 });
 
-test("evolution slash commands retain their sub-intents in fresh Feishu sessions", () => {
+test("evolution slash commands parse typed sub-intents, mobile IME forms, and safe run IDs", () => {
   for (const mode of ["evolve", "optimize"]) {
     const command = `/all-in-1-swarm-${mode}`;
-    for (const args of ["", " --fast Reduce latency", " status", " resume run-1", " stop run-1", " apply run-1"]) {
-      const text = command + args;
-      const mobile = `／${text.slice(1)}`;
-      assert.deepEqual(parseCommand(mobile), { type: "message", text, explicitSwarm: true, raw: text });
-      assert.equal(buildFreshSessionPrompt(text), text);
-      assert.equal(buildFreshSessionPrompt(mobile), text);
-    }
-    assert.notEqual(parseCommand(`${command}-other`).explicitSwarm, true);
+
+    // Bare command -> help
+    assert.deepEqual(parseCommand(`／all-in-1-swarm-${mode}`), {
+      type: "evolve",
+      mode,
+      subcommand: "help",
+      runId: "",
+      args: "",
+      error: "",
+      raw: command,
+    });
+
+    // Goal text (including words that start with status/apply/stop) -> start
+    assert.equal(parseCommand(`${command} --fast Reduce latency`).subcommand, "start");
+    assert.equal(parseCommand(`${command} status endpoint latency`).subcommand, "start");
+    assert.equal(parseCommand(`${command} apply caching to parser`).subcommand, "start");
+    assert.equal(parseCommand(`${command} stop button jitter`).subcommand, "start");
+
+    // Subcommands with --run, --run=, em-dash —run, backticks
+    assert.deepEqual(parseCommand(`\`${command} status —run run-1\``), {
+      type: "evolve",
+      mode,
+      subcommand: "status",
+      runId: "run-1",
+      args: "",
+      error: "",
+      raw: `${command} status —run run-1`,
+    });
+    assert.deepEqual(parseCommand(`${command} resume --run=run-1 Keep latency under 50ms`), {
+      type: "evolve",
+      mode,
+      subcommand: "resume",
+      runId: "run-1",
+      args: "Keep latency under 50ms",
+      error: "",
+      raw: `${command} resume --run=run-1 Keep latency under 50ms`,
+    });
+    assert.equal(parseCommand(`${command} stop --run run-1`).subcommand, "stop");
+    assert.equal(parseCommand(`${command} apply --run run-1`).subcommand, "apply");
+
+    // Reject forbidden IM flags and invalid run IDs
+    assert.match(parseCommand(`${command} status --state-dir /tmp/evil`).error, /not allowed/i);
+    assert.match(parseCommand(`${command} status --repo=/tmp/evil`).error, /not allowed/i);
+    assert.match(parseCommand(`${command} start --input /etc/passwd`).error, /not allowed/i);
+    assert.match(parseCommand(`${command} --fast improve foo --state-dir /tmp/evil`).error, /not allowed/i);
+    assert.match(parseCommand(`${command} --run evo-123`).error, /Missing goal text/i);
+    assert.match(parseCommand(`${command} status --run ../escape`).error, /Invalid run ID/i);
+    assert.match(parseCommand(`${command} status --run --bad`).error, /Missing run ID/i);
+    assert.match(parseCommand(`${command} status --run a --run b`).error, /Duplicate/i);
+
+    assert.equal(buildFreshSessionPrompt(command), command);
+    assert.equal(buildFreshSessionPrompt(`／all-in-1-swarm-${mode}`), command);
+    assert.notEqual(parseCommand(`${command}-other`).type, "evolve");
     assert.equal(buildFreshSessionPrompt(`${command}-other`), `/all-in-1-swarm ${command}-other`);
   }
+
+  // `/new /all-in-1-swarm-evolve <goal>` populates nested evolve command
+  const viaNew = parseCommand("/new /all-in-1-swarm-evolve Improve throughput");
+  assert.equal(viaNew.type, "new");
+  assert.equal(viaNew.evolve?.type, "evolve");
+  assert.equal(viaNew.evolve?.mode, "evolve");
+  assert.equal(viaNew.evolve?.subcommand, "start");
+  assert.equal(viaNew.evolve?.args, "Improve throughput");
 });
 
 test("hasStructuredBotMention fails closed without botOpenId and rejects colleague mentions", () => {

@@ -29,6 +29,261 @@ const COMMAND_ALIASES = new Map([
 ]);
 
 const SWARM_COMMAND = /^[/／](?:all-in-1-swarm(?:-evolve|-optimize)?|swarm)(?:\s|$)/i;
+const EVOLVE_COMMAND = /^\/all-in-1-swarm-(evolve|optimize)(?:\s+([\s\S]*))?$/i;
+const SAFE_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const FORBIDDEN_IM_FLAGS = new Set(["--state-dir", "--repo", "--input"]);
+
+export function isSafeRunId(value) {
+  if (typeof value !== "string") return false;
+  if (!SAFE_RUN_ID_RE.test(value)) return false;
+  if (value.includes("..") || value === "init.lock") return false;
+  return true;
+}
+
+function normalizeMobileCommandText(rawText) {
+  let text = typeof rawText === "string" ? rawText.trim() : "";
+  if (!text) return "";
+  // Strip wrapping inline backticks common when copying commands on mobile.
+  if (text.length >= 2 && text.startsWith("`") && text.endsWith("`") && !text.slice(1, -1).includes("`")) {
+    text = text.slice(1, -1).trim();
+  }
+  // Normalize full-width leading slash `／` (common on mobile Chinese IMEs).
+  if (text.startsWith("\uFF0F")) {
+    text = "/" + text.slice(1);
+  }
+  return text;
+}
+
+function normalizeLeadingFlagToken(token) {
+  // Mobile IMEs frequently autocorrect `--run` into `—run` (em-dash) or `–run` (en-dash).
+  if (/^[\u2014\u2013][A-Za-z]/.test(token)) {
+    return "--" + token.slice(1);
+  }
+  return token;
+}
+
+/**
+ * Parse `/all-in-1-swarm-evolve` or `/all-in-1-swarm-optimize` into a typed command.
+ * Returns null if `rawText` is not an evolve/optimize command.
+ */
+export function parseEvolveCommand(rawText) {
+  const text = normalizeMobileCommandText(rawText);
+  const match = text.match(EVOLVE_COMMAND);
+  if (!match) return null;
+
+  const mode = match[1].toLowerCase();
+  const rest = (match[2] || "").trim();
+  if (!rest) {
+    return {
+      type: "evolve",
+      mode,
+      subcommand: "help",
+      runId: "",
+      args: "",
+      error: "",
+      raw: text,
+    };
+  }
+
+  // Peek first token to disambiguate subcommands vs natural goals.
+  const firstSplit = extractFirstToken(rest);
+  const firstLower = firstSplit.token.toLowerCase();
+  const afterFirst = firstSplit.rest.trim();
+
+  let subcommand = "start";
+  let tail = rest;
+
+  if (firstLower === "status" || firstLower === "stop" || firstLower === "apply") {
+    // Only treat as subcommand when followed by EOL or a flag token (--..., —..., –...),
+    // so goals like `/all-in-1-swarm-optimize status endpoint latency` or `apply caching` route as `start`.
+    if (!afterFirst || /^(?:--|[\u2014\u2013][A-Za-z])/.test(afterFirst)) {
+      subcommand = firstLower;
+      tail = afterFirst;
+    }
+  } else if (firstLower === "resume") {
+    subcommand = "resume";
+    tail = afterFirst;
+  }
+
+  let runId = "";
+  let seenRun = false;
+  let remainder = tail;
+  const positional = [];
+
+  while (remainder) {
+    const { token, rest: nextRest } = extractFirstToken(remainder);
+    if (!token) break;
+    const normalized = normalizeLeadingFlagToken(token);
+
+    if (normalized.startsWith("--")) {
+      const eqIdx = normalized.indexOf("=");
+      const flagName = (eqIdx >= 0 ? normalized.slice(0, eqIdx) : normalized).toLowerCase();
+      const inlineVal = eqIdx >= 0 ? normalized.slice(eqIdx + 1) : null;
+
+      if (FORBIDDEN_IM_FLAGS.has(flagName)) {
+        return {
+          type: "evolve",
+          mode,
+          subcommand,
+          runId: "",
+          args: "",
+          error: `Option \`${flagName}\` is not allowed from Feishu IM.`,
+          raw: text,
+        };
+      }
+
+      if (flagName === "--run") {
+        if (seenRun) {
+          return {
+            type: "evolve",
+            mode,
+            subcommand,
+            runId: "",
+            args: "",
+            error: "Duplicate `--run` option.",
+            raw: text,
+          };
+        }
+        seenRun = true;
+        let val = "";
+        if (inlineVal !== null) {
+          val = inlineVal.trim();
+          remainder = nextRest;
+        } else {
+          const valTok = extractFirstToken(nextRest);
+          if (!valTok.token || normalizeLeadingFlagToken(valTok.token).startsWith("--")) {
+            return {
+              type: "evolve",
+              mode,
+              subcommand,
+              runId: "",
+              args: "",
+              error: "Missing run ID after `--run`.",
+              raw: text,
+            };
+          }
+          val = valTok.token.trim();
+          remainder = valTok.rest;
+        }
+        if (!isSafeRunId(val)) {
+          return {
+            type: "evolve",
+            mode,
+            subcommand,
+            runId: "",
+            args: "",
+            error: `Invalid run ID \`${val}\`. Use 1-128 characters matching \`[A-Za-z0-9][A-Za-z0-9_.-]*\` (no \`..\`).`,
+            raw: text,
+          };
+        }
+        runId = val;
+        continue;
+      }
+
+      if (subcommand !== "start") {
+        return {
+          type: "evolve",
+          mode,
+          subcommand,
+          runId: "",
+          args: "",
+          error: `Unknown option \`${flagName}\` for \`/all-in-1-swarm-${mode} ${subcommand}\`.`,
+          raw: text,
+        };
+      }
+      // In `start`, check remainder for forbidden IM flags before keeping goal text opaque.
+      const forbiddenInRemainder = remainder.match(
+        /(?:^|\s)(--(?:state-dir|repo|input)|[\u2014\u2013](?:state-dir|repo|input))(?:=|\s|$)/i
+      );
+      if (forbiddenInRemainder) {
+        const badFlag = normalizeLeadingFlagToken(forbiddenInRemainder[1]).toLowerCase();
+        return {
+          type: "evolve",
+          mode,
+          subcommand,
+          runId: "",
+          args: "",
+          error: `Option \`${badFlag}\` is not allowed from Feishu IM.`,
+          raw: text,
+        };
+      }
+      positional.push(remainder);
+      break;
+    }
+
+    if (subcommand === "start") {
+      // Check if forbidden flags appear later in start goal? Only reject explicit `--state-dir`/`--repo`/`--input`
+      // tokens if they appear as standalone CLI flags in the goal.
+      const forbiddenMatch = remainder.match(/(?:^|\s)(--(?:state-dir|repo|input)|[\u2014\u2013](?:state-dir|repo|input))(?:=|\s|$)/i);
+      if (forbiddenMatch) {
+        const badFlag = normalizeLeadingFlagToken(forbiddenMatch[1]).toLowerCase();
+        return {
+          type: "evolve",
+          mode,
+          subcommand,
+          runId: "",
+          args: "",
+          error: `Option \`${badFlag}\` is not allowed from Feishu IM.`,
+          raw: text,
+        };
+      }
+      positional.push(remainder);
+      break;
+    }
+
+    if (subcommand === "resume") {
+      const forbiddenMatch = remainder.match(/(?:^|\s)(--(?:state-dir|repo|input)|[\u2014\u2013](?:state-dir|repo|input))(?:=|\s|$)/i);
+      if (forbiddenMatch) {
+        const badFlag = normalizeLeadingFlagToken(forbiddenMatch[1]).toLowerCase();
+        return {
+          type: "evolve",
+          mode,
+          subcommand,
+          runId: "",
+          args: "",
+          error: `Option \`${badFlag}\` is not allowed from Feishu IM.`,
+          raw: text,
+        };
+      }
+      positional.push(remainder);
+      break;
+    }
+
+    // status / stop / apply do not accept extra positional arguments after flags.
+    return {
+      type: "evolve",
+      mode,
+      subcommand,
+      runId: "",
+      args: "",
+      error: `Unexpected argument \`${token}\` for \`/all-in-1-swarm-${mode} ${subcommand}\`.`,
+      raw: text,
+    };
+  }
+
+  const finalArgs = positional.join(" ").trim();
+  if (subcommand === "start" && !finalArgs) {
+    return {
+      type: "evolve",
+      mode,
+      subcommand,
+      runId: "",
+      args: "",
+      error: `Missing goal text for \`/all-in-1-swarm-${mode}\`. Provide a goal or use \`status\`, \`resume\`, \`stop\`, or \`apply\`.`,
+      raw: text,
+    };
+  }
+
+  return {
+    type: "evolve",
+    mode,
+    subcommand,
+    runId,
+    args: finalArgs,
+    error: "",
+    raw: text,
+  };
+}
 
 /**
  * Strip Feishu @mention placeholders (`@_user_1`, `@BotName` including CJK names)
@@ -152,14 +407,14 @@ function parseNewArgs(rest) {
  * Parse sanitized user text into a structured command or natural message.
  */
 export function parseCommand(rawText) {
-  let text = typeof rawText === "string" ? rawText.trim() : "";
+  const text = normalizeMobileCommandText(rawText);
   if (!text) {
     return { type: "empty", raw: "" };
   }
 
-  // Normalize full-width leading slash `／` (common on mobile Chinese IMEs).
-  if (text.startsWith("\uFF0F")) {
-    text = "/" + text.slice(1);
+  const evolve = parseEvolveCommand(text);
+  if (evolve) {
+    return evolve;
   }
 
   if (SWARM_COMMAND.test(text)) {
@@ -181,7 +436,8 @@ export function parseCommand(rawText) {
         switch (canonical) {
           case "new": {
             const { cwd, task, cwdError } = parseNewArgs(rest);
-            return { type: "new", cwd, task, cwdError, raw: text };
+            const nestedEvolve = task ? parseEvolveCommand(task) : null;
+            return { type: "new", cwd, task, cwdError, evolve: nestedEvolve, raw: text };
           }
           case "resume": {
             const first = rest.split(/\s+/)[0] || "";

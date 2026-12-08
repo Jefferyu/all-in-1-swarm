@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { canonical, hash } from "../lib/canonical.mjs";
-import { apply, closeRound, exportReport, openRun, resume, selectTicket, status, stop, submit, vote } from "../lib/machine.mjs";
+import { apply, closeRound, defaultStateRoot, exportReport, openRun, resume, selectTicket, status, stop, submit, vote } from "../lib/machine.mjs";
 import { currentVotes } from "../lib/verify.mjs";
 import { fixture, reviewer, veto } from "./fixtures.mjs";
 
@@ -382,4 +383,47 @@ test("CLI handles JSON over stdin and files, explicit run selection, and ambiguo
   json(["init", ...state, "--run=other", "--input=-"], JSON.stringify({ ...run.input, requestId: "init-other" }));
   cliError(["status", ...state], 3, "AMBIGUOUS_RUN");
   assert.equal(json(["status", ...selected]).run, run.options.run);
+});
+
+test("defaultStateRoot respects EVOLVE_STATE_DIR and expands leading tilde", () => {
+  const prev = process.env.EVOLVE_STATE_DIR;
+  try {
+    const customDir = path.join(os.tmpdir(), "custom-evolve-state-root");
+    process.env.EVOLVE_STATE_DIR = customDir;
+    assert.equal(defaultStateRoot(), path.resolve(customDir));
+    process.env.EVOLVE_STATE_DIR = "~/custom-evolve-tilde";
+    assert.equal(defaultStateRoot(), path.resolve(path.join(os.homedir(), "custom-evolve-tilde")));
+    delete process.env.EVOLVE_STATE_DIR;
+    assert.ok(defaultStateRoot().endsWith(path.join("plugin_data", "all-in-1-swarm-evolve")));
+  } finally {
+    if (prev === undefined) delete process.env.EVOLVE_STATE_DIR;
+    else process.env.EVOLVE_STATE_DIR = prev;
+  }
+});
+
+test("engine enforces Feishu apply-block, digest-binding, and no-apply-recovery env guards", () => {
+  const prevBlock = process.env.EVOLVE_FEISHU_BLOCK_APPLY;
+  const prevApproved = process.env.EVOLVE_FEISHU_APPROVED_BUNDLE;
+  try {
+    const fakeBundle = "a".repeat(64);
+    const otherBundle = "b".repeat(64);
+    process.env.EVOLVE_FEISHU_BLOCK_APPLY = "1";
+    delete process.env.EVOLVE_FEISHU_APPROVED_BUNDLE;
+    assert.throws(
+      () => apply({}, { requestId: "req-block", bundle: fakeBundle }),
+      (err) => err?.code === "APPLY_CONFIRMATION_REQUIRED"
+    );
+
+    process.env.EVOLVE_FEISHU_BLOCK_APPLY = "0";
+    process.env.EVOLVE_FEISHU_APPROVED_BUNDLE = fakeBundle;
+    assert.throws(
+      () => apply({}, { requestId: "req-mismatch", bundle: otherBundle }),
+      (err) => err?.code === "BUNDLE_APPROVAL_MISMATCH"
+    );
+  } finally {
+    if (prevBlock === undefined) delete process.env.EVOLVE_FEISHU_BLOCK_APPLY;
+    else process.env.EVOLVE_FEISHU_BLOCK_APPLY = prevBlock;
+    if (prevApproved === undefined) delete process.env.EVOLVE_FEISHU_APPROVED_BUNDLE;
+    else process.env.EVOLVE_FEISHU_APPROVED_BUNDLE = prevApproved;
+  }
 });

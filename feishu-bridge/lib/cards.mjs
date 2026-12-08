@@ -185,13 +185,14 @@ function makeCard({ header, elements }) {
  * patch envelope fits safely under `maxCardBytes`.
  */
 export function enforceCardBudget(card, maxCardBytes = DEFAULT_MAX_CARD_BYTES) {
-  if (measurePatchEnvelopeBytes(card) <= maxCardBytes) return card;
+  const effectiveMax = Math.min(Number(maxCardBytes) || DEFAULT_MAX_CARD_BYTES, DEFAULT_MAX_CARD_BYTES);
+  if (measurePatchEnvelopeBytes(card) <= effectiveMax) return card;
 
   const cloned = JSON.parse(JSON.stringify(card));
   const elements = cloned?.body?.elements;
   if (Array.isArray(elements)) {
     // Phase 1: Iteratively trim the largest markdown element until within budget.
-    for (let pass = 0; pass < 20 && measurePatchEnvelopeBytes(cloned) > maxCardBytes; pass += 1) {
+    for (let pass = 0; pass < 20 && measurePatchEnvelopeBytes(cloned) > effectiveMax; pass += 1) {
       let largestIdx = -1;
       let largestLen = 0;
       for (let i = 0; i < elements.length; i += 1) {
@@ -214,26 +215,26 @@ export function enforceCardBudget(card, maxCardBytes = DEFAULT_MAX_CARD_BYTES) {
     }
 
     // Phase 2: Drop trailing body elements if still over budget.
-    while (elements.length > 1 && measurePatchEnvelopeBytes(cloned) > maxCardBytes) {
+    while (elements.length > 1 && measurePatchEnvelopeBytes(cloned) > effectiveMax) {
       elements.pop();
     }
   }
 
   // Phase 3: Trim optional header metadata (tags, subtitle, title) if still over budget.
-  if (measurePatchEnvelopeBytes(cloned) > maxCardBytes && cloned.header) {
+  if (measurePatchEnvelopeBytes(cloned) > effectiveMax && cloned.header) {
     delete cloned.header.text_tag_list;
   }
-  if (measurePatchEnvelopeBytes(cloned) > maxCardBytes && cloned.header?.subtitle) {
+  if (measurePatchEnvelopeBytes(cloned) > effectiveMax && cloned.header?.subtitle) {
     delete cloned.header.subtitle;
   }
-  if (measurePatchEnvelopeBytes(cloned) > maxCardBytes && cloned.header?.title?.content) {
+  if (measurePatchEnvelopeBytes(cloned) > effectiveMax && cloned.header?.title?.content) {
     cloned.header.title.content = truncateUtf8(cloned.header.title.content, 48);
   }
 
   // Phase 4: Absolute final guarantee — clamp remaining body markdown to exact fit.
-  if (measurePatchEnvelopeBytes(cloned) > maxCardBytes && Array.isArray(cloned?.body?.elements)) {
+  if (measurePatchEnvelopeBytes(cloned) > effectiveMax && Array.isArray(cloned?.body?.elements)) {
     cloned.body.elements = [{ tag: "markdown", content: "*(content truncated to fit card limit)*" }];
-    if (measurePatchEnvelopeBytes(cloned) > maxCardBytes) {
+    if (measurePatchEnvelopeBytes(cloned) > effectiveMax) {
       cloned.body.elements[0].content = "";
     }
   }
@@ -300,6 +301,7 @@ export function buildDashboardCard({
   elapsedSec = 0,
   members = {},
   latestEntry = null,
+  evolve = null,
   queuedCount = 0,
   permissionPrompt = "",
   note = "",
@@ -347,6 +349,24 @@ export function buildDashboardCard({
         status === "running"
           ? "🐝 **Coordinator active** — waiting for Swarm board or response…"
           : `**Session:** \`${shortId}\``,
+    });
+  }
+
+  if (evolve && typeof evolve === "object") {
+    const modeLabel = evolve.mode === "optimize" ? "Optimize" : "Evolve";
+    const runShort = truncateUtf8(String(evolve.runId || ""), 20);
+    const roundStr = evolve.maxRounds
+      ? `R${evolve.completedRounds || 0}/${evolve.maxRounds}`
+      : `R${evolve.completedRounds || 0}`;
+    const bestStr = formatEvolveScore(evolve.best?.scalar ?? 0);
+    const deltaVal = (evolve.best?.scalar ?? 0) - (evolve.baseline?.scalar ?? 0);
+    const deltaStr = formatEvolveDelta(deltaVal);
+    const ticketPart = evolve.activeTicket
+      ? ` · Ticket #${evolve.activeTicket.ordinal} (${evolve.activeTicket.status})`
+      : "";
+    elements.push({
+      tag: "markdown",
+      content: `🧬 **${modeLabel}** \`${runShort}\` · **${evolve.phase || "ACTIVE"}** · ${roundStr}\nScore: **${bestStr}** (${deltaStr}) · Admitted: ${evolve.totalAdmitted || 0}${ticketPart}`,
     });
   }
 
@@ -436,26 +456,29 @@ export function buildWorkerEntryCard({
  * request body (`{"receive_id":"...","msg_type":"post","content":"<escaped inner JSON>"}`)
  * stays strictly below `maxEnvelopeBytes` (default 24 KB, well under Feishu's 30 KB limit).
  */
+export function measureFeishuPostEnvelopeBytes(markdown) {
+  const txt = String(markdown ?? "");
+  const escapeGoHtml = (jsonStr) => jsonStr.replace(/[<>&\u2028\u2029]/g, "\\u003c");
+  const inner = escapeGoHtml(
+    JSON.stringify({ zh_cn: { content: [[{ tag: "md", text: txt }]] } })
+  );
+  const outer = escapeGoHtml(
+    JSON.stringify({
+      receive_id: "oc_00000000000000000000000000000000",
+      msg_type: "post",
+      content: inner,
+    })
+  );
+  return Buffer.byteLength(outer, "utf8");
+}
+
 export function truncateForFeishuPost(
   markdown,
   maxEnvelopeBytes = 24_000,
   suffix = "\n… *(truncated)*"
 ) {
   const input = String(markdown ?? "");
-  const escapeGoHtml = (jsonStr) => jsonStr.replace(/[<>&\u2028\u2029]/g, "\\u003c");
-  const measure = (txt) => {
-    const inner = escapeGoHtml(
-      JSON.stringify({ zh_cn: { content: [[{ tag: "md", text: txt }]] } })
-    );
-    const outer = escapeGoHtml(
-      JSON.stringify({
-        receive_id: "oc_00000000000000000000000000000000",
-        msg_type: "post",
-        content: inner,
-      })
-    );
-    return Buffer.byteLength(outer, "utf8");
-  };
+  const measure = measureFeishuPostEnvelopeBytes;
   if (measure(input) <= maxEnvelopeBytes) return input;
   if (measure("") > maxEnvelopeBytes) return "";
 
@@ -540,7 +563,10 @@ export function buildFinalCardWithMeta({
     elements.push({ tag: "hr" });
     elements.push({
       tag: "markdown",
-      content: `Reply directly to continue \`${shortId}\` · \`/new\` fresh swarm · \`/resume\` switch session`,
+      content:
+        status === "waiting_input"
+          ? `Reply in plain text to continue \`${shortId}\` · \`/status\` details · \`/stop\` abort`
+          : `Reply directly to continue \`${shortId}\` · \`/new\` fresh swarm · \`/resume\` switch session`,
     });
 
     const card = enforceCardBudget(
@@ -727,12 +753,14 @@ export function buildHelpCard({ allowWorkspaces = false, maxCardBytes = DEFAULT_
   lines.push("- `/help` (`/帮助`) — Show this guide");
   lines.push(
     "",
-    "**Scored Swarm Commands**",
-    "- `/all-in-1-swarm-evolve <goal>` — Explore improvements",
-    "- `/all-in-1-swarm-optimize <goal>` — Refine a working baseline",
-    "",
-    "For `status`, `resume`, `stop`, or `apply`, use the full command with `--run ID`.",
-    "To pause a run during an active turn, send `/stop` first, then `/all-in-1-swarm-evolve stop --run ID` (or the optimize equivalent)."
+    "**Scored Swarm Commands** *(auto-tracks active run per chat; `--run ID` optional)*",
+    "- `/all-in-1-swarm-evolve <goal>` — Explore improvements (batched interview → live round scores → best pick)",
+    "- `/all-in-1-swarm-optimize <goal>` — Refine a working baseline with focused diffs",
+    "- `/all-in-1-swarm-evolve status [--run ID]` — Instant score progression & status card",
+    "- `/all-in-1-swarm-evolve resume [--run ID] [clarification]` — Refresh readiness or resolve deadlock",
+    "- `/all-in-1-swarm-evolve stop [--run ID]` — Durably pause a run (send `/stop` first if a turn is active)",
+    "- `/all-in-1-swarm-evolve apply [--run ID]` — Review best pick digest & confirm apply (never auto-applies)",
+    "*(All subcommands also work with `/all-in-1-swarm-optimize`. Reply in plain text during interviews.)*"
   );
 
   return buildNoticeCard({
@@ -741,6 +769,479 @@ export function buildHelpCard({ allowWorkspaces = false, maxCardBytes = DEFAULT_
     template: "indigo",
     body: lines.join("\n"),
     hint: "Once a session is active, send plain text directly to iterate and optimize requirements.",
+    maxCardBytes,
+  });
+}
+
+// =============================================================================
+// Evolve / Optimize Card 2.0 Builders (<= 24 KB double-encoded, <= 3 tags)
+// =============================================================================
+
+export function formatEvolveScore(qValue) {
+  const n = Number(qValue);
+  if (!Number.isFinite(n)) return "0.000";
+  return (n / 1_000_000).toFixed(3);
+}
+
+export function formatEvolveDelta(qDelta) {
+  const n = Number(qDelta);
+  if (!Number.isFinite(n) || n === 0) return "±0.000";
+  const sign = n > 0 ? "+" : "-";
+  return `${sign}${(Math.abs(n) / 1_000_000).toFixed(3)}`;
+}
+
+function evolveCmdPrefix(mode) {
+  return mode === "optimize" ? "/all-in-1-swarm-optimize" : "/all-in-1-swarm-evolve";
+}
+
+function formatBudgetLine(usage = {}, limits = {}, budgetPct = 0) {
+  const parts = [];
+  if (limits.evalCalls > 0) parts.push(`Evals ${usage.evalCalls || 0}/${limits.evalCalls}`);
+  if (limits.dispatches > 0) parts.push(`Dispatches ${usage.dispatches || 0}/${limits.dispatches}`);
+  if (limits.activeMs > 0) {
+    parts.push(`Time ${formatDuration((usage.activeMs || 0) / 1000)}/${formatDuration(limits.activeMs / 1000)}`);
+  }
+  if (budgetPct > 0) parts.push(`${budgetPct}%`);
+  return parts.join(" · ") || "Budget active";
+}
+
+function buildCompactTrajectory(baselineScalar, rounds = [], maxPoints = 6) {
+  const pts = [`R0 ${formatEvolveScore(baselineScalar)}`];
+  const slice = rounds.length > maxPoints ? rounds.slice(-maxPoints) : rounds;
+  if (rounds.length > maxPoints) {
+    pts.push("…");
+  }
+  for (const r of slice) {
+    pts.push(`R${r.number} ${formatEvolveScore(r.best)}`);
+  }
+  return pts.join(" → ");
+}
+
+export function buildEvolveStartCard(snap, { maxCardBytes = DEFAULT_MAX_CARD_BYTES } = {}) {
+  const cmd = evolveCmdPrefix(snap.mode);
+  const modeUpper = snap.mode === "optimize" ? "OPTIMIZE" : "EVOLVE";
+  const tags = [
+    { text: modeUpper, color: "indigo" },
+    { text: "BASELINE", color: "wathet" },
+    { text: truncateUtf8(snap.runId, 20), color: "neutral" },
+  ];
+
+  const baseScore = formatEvolveScore(snap.baseline?.scalar ?? 0);
+  const showEndpoint = snap.endpoint && snap.endpoint !== snap.combinedId;
+  const endpointLine = showEndpoint
+    ? ` · Endpoint (\`${snap.endpoint}\`): **${formatEvolveScore(snap.baseline?.endpointScore ?? 0)}**`
+    : "";
+
+  const elements = [
+    {
+      tag: "markdown",
+      content: `**Goal:** ${truncateUtf8(snap.goal || "(no goal)", 320)}`,
+    },
+    {
+      tag: "markdown",
+      content:
+        `**Baseline Frozen:** **${baseScore}**${endpointLine}\n` +
+        `**Fidelity:** \`${snap.tier || "deterministic"}\` · **Limits:** ${snap.maxRounds || 0} rounds / ${snap.maxAttempts || 0} attempts\n` +
+        `**Budget:** ${formatBudgetLine(snap.usage, snap.limits, snap.budgetPct)}`,
+    },
+    { tag: "hr" },
+    {
+      tag: "markdown",
+      content: `\`${cmd} status --run ${snap.runId}\` · \`/stop\` abort turn`,
+    },
+  ];
+
+  const card = makeCard({
+    header: makeHeader({
+      title: `🧬 ${modeUpper === "OPTIMIZE" ? "Optimize" : "Evolve"} Baseline Frozen`,
+      subtitle: `📁 ${snap.repoLabel || "repo"} · Run ${truncateUtf8(snap.runId, 24)}`,
+      template: "wathet",
+      tags,
+    }),
+    elements,
+  });
+  return enforceCardBudget(card, maxCardBytes);
+}
+
+export function buildEvolveRoundCard(
+  snap,
+  { missedCount = 1, maxCardBytes = DEFAULT_MAX_CARD_BYTES } = {}
+) {
+  const effectiveMax = Math.min(Number(maxCardBytes) || DEFAULT_MAX_CARD_BYTES, DEFAULT_MAX_CARD_BYTES);
+  const cmd = evolveCmdPrefix(snap.mode);
+  const modeUpper = snap.mode === "optimize" ? "OPTIMIZE" : "EVOLVE";
+  const latest = snap.rounds?.[snap.rounds.length - 1] || null;
+  const roundNum = latest?.number || snap.completedRounds || 0;
+  const maxRounds = snap.maxRounds || 0;
+
+  const baseScore = snap.baseline?.scalar ?? 0;
+  const prevBest = latest?.prevBest ?? baseScore;
+  const curBest = latest?.best ?? snap.best?.scalar ?? baseScore;
+  const deltaPrev = curBest - prevBest;
+  const deltaBase = curBest - baseScore;
+
+  const improved = Boolean(latest?.material) || deltaPrev > 0;
+  const hasSplitOrVeto = Boolean(latest?.split) || (latest?.vetoedCount || 0) > 0;
+  const template = improved ? "green" : hasSplitOrVeto ? "orange" : "blue";
+  const arrow = deltaPrev > 0 ? "▲" : deltaPrev < 0 ? "▼" : "→";
+
+  const tags = [
+    { text: `R${roundNum}/${maxRounds || "?"}`, color: template },
+    { text: deltaBase === 0 ? "FLAT" : formatEvolveDelta(deltaBase), color: deltaBase > 0 ? "green" : "neutral" },
+    { text: modeUpper, color: "indigo" },
+  ];
+
+  const showEndpoint = snap.endpoint && snap.endpoint !== snap.combinedId;
+
+  const buildWithDetail = ({ includeHistory, maxHypBytes, maxTrajectoryPts }) => {
+    const elements = [];
+
+    const kpiLines = [
+      `**Score:** ${formatEvolveScore(baseScore)} → ${formatEvolveScore(prevBest)} → **${formatEvolveScore(curBest)}** (${arrow} ${formatEvolveDelta(deltaPrev)} round · ${formatEvolveDelta(deltaBase)} vs base)`,
+    ];
+    if (showEndpoint) {
+      kpiLines.push(
+        `**Endpoint (\`${snap.endpoint}\`):** ${formatEvolveScore(snap.baseline?.endpointScore ?? 0)} → **${formatEvolveScore(snap.best?.endpointScore ?? 0)}** (${formatEvolveDelta((snap.best?.endpointScore ?? 0) - (snap.baseline?.endpointScore ?? 0))})`
+      );
+    }
+    kpiLines.push(
+      `**Round Outcome:** ✅ ${latest?.admittedCount || 0} admitted · ❌ ${latest?.rejectedCount || 0} rejected` +
+        ((latest?.vetoedCount || 0) > 0 ? ` (🛡️ ${latest.vetoedCount} vetoed)` : "") +
+        ` · Frontier: ${snap.frontierCount || 0} · HV: ${formatEvolveScore(latest?.hv ?? snap.best?.hv ?? 0)}`
+    );
+    if (missedCount > 1) {
+      kpiLines.push(`*Coalesced ${missedCount} rounds since last update.*`);
+    }
+    elements.push({ tag: "markdown", content: kpiLines.join("\n") });
+
+    // Qualitative textual performance summary
+    const perfLines = [];
+    if (latest?.topAdmitted) {
+      const top = latest.topAdmitted;
+      const hyp = top.hypothesis
+        ? truncateUtf8(top.hypothesis.replace(/\s+/g, " "), maxHypBytes)
+        : "Admitted candidate passed replay and unanimous review.";
+      const unitInfo = top.units?.length ? ` (${top.units.slice(0, 3).join(", ")})` : "";
+      perfLines.push(
+        `**Top Admitted** · \`${top.artifact.slice(0, 10)}\` · **${formatEvolveScore(top.scalar)}**${unitInfo}\n*${hyp}*`
+      );
+    } else if (latest?.vetoReasons?.length) {
+      perfLines.push(
+        `**Veto Findings:** ${truncateUtf8(latest.vetoReasons.join("; "), maxHypBytes)}`
+      );
+    } else {
+      perfLines.push("*No new candidate admitted this round; search continues from current archive.*");
+    }
+    elements.push({ tag: "markdown", content: perfLines.join("\n") });
+
+    if (includeHistory && snap.rounds?.length > 0) {
+      elements.push({
+        tag: "markdown",
+        content: `**Trajectory:** ${buildCompactTrajectory(baseScore, snap.rounds, maxTrajectoryPts)}`,
+      });
+    }
+
+    elements.push({ tag: "hr" });
+    elements.push({
+      tag: "markdown",
+      content:
+        `**Budget:** ${formatBudgetLine(snap.usage, snap.limits, snap.budgetPct)} · Attempts ${snap.attempts || 0}/${snap.maxAttempts || 0}\n` +
+        `\`${cmd} status --run ${snap.runId}\` · \`${cmd} stop --run ${snap.runId}\``,
+    });
+
+    return makeCard({
+      header: makeHeader({
+        title: `📈 Round ${roundNum}/${maxRounds || "?"} · ${formatEvolveScore(curBest)} (${formatEvolveDelta(deltaBase)})`,
+        subtitle: `📁 ${snap.repoLabel || "repo"} · Run ${truncateUtf8(snap.runId, 24)} · ${snap.phase}`,
+        template,
+        tags,
+      }),
+      elements,
+    });
+  };
+
+  const tiers = [
+    { includeHistory: true, maxHypBytes: 360, maxTrajectoryPts: 6 },
+    { includeHistory: true, maxHypBytes: 180, maxTrajectoryPts: 4 },
+    { includeHistory: false, maxHypBytes: 120, maxTrajectoryPts: 0 },
+  ];
+  for (const t of tiers) {
+    const card = buildWithDetail(t);
+    if (measurePatchEnvelopeBytes(card) <= effectiveMax) return card;
+  }
+  return enforceCardBudget(buildWithDetail(tiers[tiers.length - 1]), effectiveMax);
+}
+
+export function buildEvolveAlertCard(
+  snap,
+  { alertType = "PAUSED_DEADLOCK", maxCardBytes = DEFAULT_MAX_CARD_BYTES } = {}
+) {
+  const cmd = evolveCmdPrefix(snap.mode);
+  const modeUpper = snap.mode === "optimize" ? "OPTIMIZE" : "EVOLVE";
+  const tags = [
+    { text: "ACTION NEEDED", color: "orange" },
+    { text: modeUpper, color: "indigo" },
+    { text: truncateUtf8(snap.runId, 20), color: "neutral" },
+  ];
+
+  let title = "⚠️ Evolution Action Needed";
+  let body = "";
+  let hint = "";
+
+  if (alertType === "PAUSED_DEADLOCK") {
+    title = "⚠️ Verifier Deadlock — Clarification Needed";
+    const rules = snap.disputedRules?.length
+      ? snap.disputedRules.map((r) => `- \`${r}\``).join("\n")
+      : "- *(check status for disputed rules)*";
+    body =
+      `Run \`${snap.runId}\` paused after **${snap.splitStreak || 2}** consecutive split rounds.\n\n` +
+      `**Disputed Rules:**\n${rules}\n\n` +
+      `**How to resume:** Reply with your clarification using:\n` +
+      `\`${cmd} resume --run ${snap.runId} <your clarification>\``;
+    hint = `Or pause permanently with \`${cmd} stop --run ${snap.runId}\`.`;
+  } else if (alertType === "WAITING_VERIFIER") {
+    title = "⚠️ Waiting for Verifier Panel";
+    const missing =
+      snap.missingEvidence === "verifier-panel"
+        ? "No eligible verifier panel is currently available."
+        : `Pending verifier seat \`#${snap.missingEvidence ?? 0}\` or replay evidence.`;
+    body =
+      `Run \`${snap.runId}\` is waiting on verification.\n${missing}\n\n` +
+      `Refresh provider readiness and continue with:\n` +
+      `\`${cmd} resume --run ${snap.runId}\``;
+    hint = `Check details with \`${cmd} status --run ${snap.runId}\`.`;
+  } else {
+    title = `⚠️ Budget Notice (${snap.budgetPct || 80}% Used)`;
+    body =
+      `Run \`${snap.runId}\` has consumed **${snap.budgetPct || 80}%** of its configured budget.\n` +
+      `${formatBudgetLine(snap.usage, snap.limits, snap.budgetPct)}\n` +
+      `Current Best: **${formatEvolveScore(snap.best?.scalar ?? 0)}** (${formatEvolveDelta((snap.best?.scalar ?? 0) - (snap.baseline?.scalar ?? 0))} vs baseline).`;
+    hint = `Let it finalize naturally or pause with \`${cmd} stop --run ${snap.runId}\`.`;
+  }
+
+  return buildNoticeCard({
+    title,
+    subtitle: `📁 ${snap.repoLabel || "repo"} · Round ${snap.completedRounds || 0}/${snap.maxRounds || "?"}`,
+    template: "orange",
+    body,
+    hint,
+    tags,
+    maxCardBytes,
+  });
+}
+
+const OUTCOME_STYLE = {
+  RELEASE_READY: { template: "green", emoji: "🏆", label: "RELEASE READY" },
+  APPLIED: { template: "green", emoji: "✅", label: "APPLIED" },
+  NO_RELEASE: { template: "orange", emoji: "⚠️", label: "NO RELEASE" },
+  NO_FINALIST: { template: "orange", emoji: "⚠️", label: "NO FINALIST" },
+  STOPPED: { template: "grey", emoji: "🛑", label: "STOPPED" },
+};
+
+/**
+ * Build Final Summary & Best Pick card with semantic tier-shrinking so
+ * `runId`, score delta, full 64-char `content_sha256`, file count, and
+ * standalone `apply` command are never truncated or dropped.
+ */
+export function buildEvolveSummaryCardWithMeta(
+  snap,
+  { maxCardBytes = DEFAULT_MAX_CARD_BYTES } = {}
+) {
+  const effectiveMax = Math.min(Number(maxCardBytes) || DEFAULT_MAX_CARD_BYTES, DEFAULT_MAX_CARD_BYTES);
+  const style = OUTCOME_STYLE[snap.phase] || OUTCOME_STYLE.STOPPED;
+  const cmd = evolveCmdPrefix(snap.mode);
+  const modeUpper = snap.mode === "optimize" ? "OPTIMIZE" : "EVOLVE";
+  const finalist = snap.finalist || null;
+  const allFiles = Array.isArray(finalist?.files) ? finalist.files.map((f) => f.path) : [];
+
+  const tags = [
+    { text: style.label, color: style.template === "grey" ? "neutral" : style.template },
+    { text: modeUpper, color: "indigo" },
+    { text: truncateUtf8(snap.runId, 20), color: "neutral" },
+  ];
+
+  const baseScore = snap.baseline?.scalar ?? 0;
+  const finalScore = finalist ? finalist.scalar : snap.best?.scalar ?? baseScore;
+  const deltaScore = finalScore - baseScore;
+  const showEndpoint = snap.endpoint && snap.endpoint !== snap.combinedId;
+
+  const buildTier = ({ maxPaths, includeRounds, includeLessons, maxHypBytes, maxGoalBytes }) => {
+    const elements = [];
+
+    // 1. Core KPI & outcome summary (protected)
+    const kpiLines = [];
+    if (maxGoalBytes > 0 && snap.goal) {
+      kpiLines.push(`**Goal:** ${truncateUtf8(snap.goal, maxGoalBytes)}`);
+    }
+    kpiLines.push(
+      `**Score:** ${formatEvolveScore(baseScore)} → **${formatEvolveScore(finalScore)}** (${formatEvolveDelta(deltaScore)})` +
+        ` · Rounds: ${snap.completedRounds || 0}/${snap.maxRounds || "?"} · Admitted: ${snap.totalAdmitted || 0}`
+    );
+    if (showEndpoint) {
+      const epBase = snap.baseline?.endpointScore ?? 0;
+      const epFinal = finalist ? finalist.endpointScore : snap.best?.endpointScore ?? epBase;
+      kpiLines.push(
+        `**Endpoint (\`${snap.endpoint}\`):** ${formatEvolveScore(epBase)} → **${formatEvolveScore(epFinal)}** (${formatEvolveDelta(epFinal - epBase)})`
+      );
+    }
+    if (snap.reason) {
+      kpiLines.push(`**Stop Reason:** \`${snap.reason}\``);
+    }
+    elements.push({ tag: "markdown", content: kpiLines.join("\n") });
+
+    // 2. Best Pick & Explicit Apply Confirmation (placed BEFORE verbose sections so never dropped!)
+    let pathsTruncated = false;
+    if (finalist) {
+      const pickLines = ["**Best Pick**"];
+      if (finalist.contentSha256) {
+        // NEVER truncate the 64-char content_sha256!
+        pickLines.push(`Bundle \`content_sha256\`: \`${finalist.contentSha256}\``);
+      } else if (finalist.bundle) {
+        pickLines.push(`Bundle: \`${finalist.bundle}\` *(manifest unverified)*`);
+      }
+      if (finalist.hypothesis && maxHypBytes > 0) {
+        pickLines.push(
+          `**What Improved:** *${truncateUtf8(finalist.hypothesis.replace(/\s+/g, " "), maxHypBytes)}*`
+        );
+      }
+      if (allFiles.length > 0) {
+        const shown = allFiles.slice(0, maxPaths);
+        pathsTruncated = shown.length < allFiles.length;
+        const pathList = shown.map((p) => `- \`${p}\``).join("\n");
+        const overflowNote = pathsTruncated
+          ? shown.length === 0
+            ? `\n*Full list of ${allFiles.length} file(s) follows in the next message.*`
+            : `\n*+${allFiles.length - shown.length} more file(s) (see follow-up message)*`
+          : "";
+        pickLines.push(
+          `**Changed Files (${allFiles.length}, ${finalist.changedBytes || 0} B):**` +
+            (pathList ? `\n${pathList}` : "") +
+            overflowNote
+        );
+      }
+      elements.push({ tag: "markdown", content: pickLines.join("\n") });
+    }
+
+    if (snap.phase === "RELEASE_READY") {
+      if (finalist?.manifestVerified && finalist?.contentSha256) {
+        elements.push({
+          tag: "markdown",
+          content:
+            `⚠️ **Changes are isolated and NOT auto-applied.** Review the digest and files above, then confirm apply by sending:\n` +
+            `${cmd} apply --run ${snap.runId}`,
+        });
+      } else {
+        elements.push({
+          tag: "markdown",
+          content:
+            `⚠️ **Finalist bundle manifest failed verification** — cannot offer safe apply until integrity is resolved.`,
+        });
+      }
+    } else if (snap.phase === "APPLIED") {
+      elements.push({
+        tag: "markdown",
+        content: `✅ **Applied to repository.** Artifact \`${(snap.applied?.artifact || finalist?.artifact || "").slice(0, 12)}\` is now live.`,
+      });
+    } else if (snap.phase === "STOPPED") {
+      elements.push({
+        tag: "markdown",
+        content: `Paused durably. Continue anytime with:\n${cmd} resume --run ${snap.runId}`,
+      });
+    }
+
+    // 3. Optional Round Trajectory (shrunk first under tight budgets)
+    if (includeRounds && snap.rounds?.length > 0) {
+      const traj = buildCompactTrajectory(baseScore, snap.rounds, 8);
+      const recentRows = snap.rounds.slice(-4).map((r) => {
+        const statusIcon = r.admittedCount > 0 ? "✅" : r.vetoedCount > 0 ? "🛡️" : "⚪";
+        return `**R${r.number}** · ${formatEvolveScore(r.prevBest)} → **${formatEvolveScore(r.best)}** (${formatEvolveDelta(r.deltaFromPrev)}) · ${statusIcon} ${r.admittedCount} adm`;
+      });
+      elements.push({ tag: "hr" });
+      elements.push({
+        tag: "markdown",
+        content: `**Score Progression**\n${traj}\n${recentRows.join("\n")}`,
+      });
+    }
+
+    // 4. Optional Lessons & Budget
+    if (includeLessons && snap.topLessons?.length > 0) {
+      const lessonLines = snap.topLessons
+        .slice(0, 3)
+        .map((l) => `- [${l.kind}] ${truncateUtf8(l.action, 140)}`);
+      elements.push({
+        tag: "markdown",
+        content: `**Key Takeaways**\n${lessonLines.join("\n")}`,
+      });
+    }
+
+    elements.push({
+      tag: "markdown",
+      content: `**Budget Used:** ${formatBudgetLine(snap.usage, snap.limits, snap.budgetPct)}`,
+    });
+
+    const card = makeCard({
+      header: makeHeader({
+        title: `${style.emoji} ${modeUpper === "OPTIMIZE" ? "Optimize" : "Evolve"} ${style.label}`,
+        subtitle: `📁 ${snap.repoLabel || "repo"} · Run ${truncateUtf8(snap.runId, 24)}`,
+        template: style.template,
+        tags,
+      }),
+      elements,
+    });
+    return { card, pathsTruncated };
+  };
+
+  const tiers = [
+    { maxPaths: 12, includeRounds: true, includeLessons: true, maxHypBytes: 360, maxGoalBytes: 240 },
+    { maxPaths: 8, includeRounds: true, includeLessons: false, maxHypBytes: 220, maxGoalBytes: 140 },
+    { maxPaths: 5, includeRounds: false, includeLessons: false, maxHypBytes: 140, maxGoalBytes: 80 },
+    { maxPaths: 2, includeRounds: false, includeLessons: false, maxHypBytes: 80, maxGoalBytes: 0 },
+    { maxPaths: 0, includeRounds: false, includeLessons: false, maxHypBytes: 0, maxGoalBytes: 0 },
+  ];
+
+  for (const t of tiers) {
+    const built = buildTier(t);
+    if (measurePatchEnvelopeBytes(built.card) <= effectiveMax) {
+      return { card: built.card, pathsTruncated: built.pathsTruncated, allFiles };
+    }
+  }
+  const fallback = buildTier(tiers[tiers.length - 1]);
+  return {
+    card: enforceCardBudget(fallback.card, effectiveMax),
+    pathsTruncated: allFiles.length > 0,
+    allFiles,
+  };
+}
+
+export function buildEvolveSummaryCard(snap, opts) {
+  return buildEvolveSummaryCardWithMeta(snap, opts).card;
+}
+
+export function buildEvolveRunPickerCard(
+  runs = [],
+  { mode = "evolve", action = "status", maxCardBytes = DEFAULT_MAX_CARD_BYTES } = {}
+) {
+  const cmd = evolveCmdPrefix(mode);
+  const shown = runs.slice(0, 8);
+  const lines = shown.map((r, i) => {
+    const rCmd = evolveCmdPrefix(r.mode || mode);
+    const delta = formatEvolveDelta((r.best?.scalar ?? 0) - (r.baseline?.scalar ?? 0));
+    return (
+      `**${i + 1}.** \`${r.runId}\` · **${r.phase}** · R${r.completedRounds || 0}/${r.maxRounds || "?"} · ` +
+      `${formatEvolveScore(r.best?.scalar ?? 0)} (${delta})\n` +
+      `   \`${rCmd} ${action} --run ${r.runId}\``
+    );
+  });
+  if (runs.length > shown.length) {
+    lines.push(`*+${runs.length - shown.length} more run(s)*`);
+  }
+  return buildNoticeCard({
+    title: "🧬 Select an Evolution Run",
+    subtitle: `Multiple runs found — specify --run ID`,
+    template: "indigo",
+    body: lines.join("\n\n") || `No runs found. Start one with \`${cmd} <goal>\`.`,
+    hint: `Pass \`--run <id>\` explicitly for \`${action}\`.`,
+    tags: [{ text: `${runs.length} runs`, color: "blue" }],
     maxCardBytes,
   });
 }

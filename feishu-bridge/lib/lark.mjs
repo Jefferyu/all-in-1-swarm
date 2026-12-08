@@ -433,6 +433,7 @@ export class LarkClient {
     replyToMessageId = "",
     replyInThread = false,
     idempotencyKey = makeIdempotencyKey("md"),
+    signal = null,
   }) {
     // Send verbatim `post` JSON with a single `md` node so `lark-cli --markdown` heading
     // rewriting cannot unexpectedly expand the payload past Feishu's 30 KB limit.
@@ -471,7 +472,7 @@ export class LarkClient {
           "--idempotency-key",
           idempotencyKey.slice(0, 50),
         ];
-    const res = await this.#execWithRetry(args, { stdinData: postPayload });
+    const res = await this.#execWithRetry(args, { stdinData: postPayload, signal });
     return {
       messageId: extractLarkMessageId(res.json),
       raw: res.json,
@@ -699,9 +700,18 @@ export class EventConsumerSupervisor {
     return removed;
   }
 
+  getLatestIngestSeq() {
+    return this.nextIngestSeq;
+  }
+
   #dispatchHandler(item) {
     const promise = Promise.resolve()
-      .then(() => this.onEvent(item.evt, { ingestSeq: item.ingestSeq }))
+      .then(() =>
+        this.onEvent(item.evt, {
+          ingestSeq: item.ingestSeq,
+          ingressAt: item.ingressAt,
+        })
+      )
       .catch((err) => {
         this.onLog("error", `Event handler error: ${err?.message || err}`);
       })
@@ -717,7 +727,7 @@ export class EventConsumerSupervisor {
   #enqueueEvent(evt) {
     if (this.stopping) return;
     this.nextIngestSeq += 1;
-    const item = { evt, ingestSeq: this.nextIngestSeq };
+    const item = { evt, ingestSeq: this.nextIngestSeq, ingressAt: Date.now() };
 
     let priority = false;
     try {

@@ -72,7 +72,7 @@ curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/i
 | `/all-in-1-swarm-evolve stop --run ID` | 暂停运行，可在之后恢复。 |
 | `/all-in-1-swarm-evolve apply --run ID` | 检查仓库是否发生变动，并应用确切的待发布包。 |
 
-`/all-in-1-swarm-optimize` 支持同样的子操作。在飞书中，每个子操作都要发送完整的斜杠命令，并带上 `--run ID`。单独发送 `/status`、`/resume` 或 `/stop` 管理的是飞书会话。如果要在会话回合进行中暂停运行，先发送 `/stop` 中止当前回合，再发送 `/all-in-1-swarm-evolve stop --run ID` 或对应的 optimize 命令来暂停引擎运行。
+`/all-in-1-swarm-optimize` 支持同样的子操作。在飞书中，`feishu-bridge` 已支持完整的演化/优化闭环：多轮纯文本批量访谈、按会话自动追踪活跃 `runId`（`status`/`resume`/`stop`/`apply` 可省略 `--run ID`，显式传入同样生效）、实时分轮评分进度卡片（基线 → 当前最佳分数与增幅、入围/否决摘要与预算）、僵局/校验器告警卡片，以及最终总结与最佳方案卡片（完整 64 位 `content_sha256`、变更文件路径与显式 `apply` 确认指令，绝不自动应用）。单独发送 `/status`、`/resume` 或 `/stop` 管理飞书会话（`/status` 会同时展示当前演化进度）。如果要在回合进行中暂停运行，先发送 `/stop` 中止当前回合，再发送 `/all-in-1-swarm-evolve stop [--run ID]`（或对应的 optimize 命令）持久化暂停引擎运行。
 
 两个技能都使用零 npm 依赖的 `all-in-1-swarm-evolve` CLI，支持 Node 20 及以上版本。优化模式在初始化时设置 `config.mode: "optimize"`。在运行所属仓库下，可用 `all-in-1-swarm-evolve status --run ID --json` 或 `all-in-1-swarm-evolve report --run ID --json` 查看进度和报告。如果初始化时指定了 `--state-dir`，后续调用需使用同一目录。源码入口为 `node evolve-engine/bin/all-in-1-swarm-evolve.mjs`。配置细节和完整命令见[访谈协议](skills/all-in-1-swarm-evolve/references/interview-protocol.md)和[引擎参考](skills/all-in-1-swarm-evolve/references/algorithm-spec.md)。
 
@@ -335,7 +335,7 @@ all-in-1-swarm-feishu start    # 实时监听飞书消息并推送 Swarm 卡片
 | 指令 | 中文别名 | 说明 |
 | :--- | :--- | :--- |
 | `/new [--cwd <path>] [任务]` | `/新任务` | 开启新的 `/all-in-1-swarm` 会话（单独发 `/new` 进入 10 分钟待命态，下一条消息自动启动） |
-| `/all-in-1-swarm-evolve …` 或 `/all-in-1-swarm-optimize …` | — | 向协调者发送带评分的搜索任务或运行子操作。 |
+| `/all-in-1-swarm-evolve <目标>` 或 `/all-in-1-swarm-optimize <目标>` | — | 发起带评分的搜索（批量访谈 → 实时分轮评分卡片 → 最佳方案确认）；`status`/`resume`/`stop`/`apply` 自动追踪活跃运行，`--run ID` 可选。 |
 | `/resume [序号 \| ID前缀]` | `/继续` | 发送编号会话选择卡片（按 `.db` 修改时间倒序 + Swarm 元数据），或切换到指定会话 |
 | `/sessions` | `/会话` | 查看最近可恢复会话列表 |
 | `/status` | `/状态` | 查看当前会话、排队状态与工蜂花名册 |

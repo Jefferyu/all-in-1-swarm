@@ -39,4 +39,7 @@ Follow the [evolution coordinator](../all-in-1-swarm-evolve/SKILL.md) with
 
 `status`, `resume`, `stop`, and `apply` use the shared engine commands. Keep the
 selected repository and state directory, and pass `--run ID` when choosing among
-multiple runs. Changing the mode of an existing contract requires a new run.
+multiple runs (in Feishu, `feishu-bridge` tracks your active run automatically
+per chat and streams live per-round score and best-pick cards, while still
+honoring explicit `--run ID`). Changing the mode of an existing contract
+requires a new run.

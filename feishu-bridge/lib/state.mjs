@@ -25,6 +25,8 @@ const STATE_VERSION = 1;
 const MAX_DEDUP_ENTRIES = 10_000;
 const MAX_PICKERS_PER_SCOPE = 5;
 const MAX_KNOWN_PICKER_IDS = 500;
+const MAX_EVOLVE_WATERMARKS = 500;
+const MAX_EVOLVE_RUNS = 500;
 
 function isPlainObject(v) {
   return Boolean(v && typeof v === "object" && !Array.isArray(v));
@@ -355,6 +357,9 @@ export class StateStore {
       chats: {},
       scopes: {},
       sessions: {},
+      evolveRuns: {},
+      evolveRunsOverflowed: false,
+      evolveWatermarks: {},
     };
   }
 
@@ -383,11 +388,20 @@ export class StateStore {
         `Invalid root structure in bridge state file ${this.statePath}. Back up or remove it manually before restarting.`
       );
     }
-    for (const key of ["dedup", "chats", "scopes", "sessions"]) {
+    for (const key of ["dedup", "chats", "scopes", "sessions", "evolveRuns", "evolveWatermarks"]) {
       if (parsed[key] !== undefined && !isPlainObject(parsed[key])) {
         throw new Error(
           `Corrupt field "${key}" in bridge state file ${this.statePath} (expected object). Back up or remove it manually before restarting.`
         );
+      }
+    }
+    const evolveRuns = parsed.evolveRuns ? parsed.evolveRuns : {};
+    const evolveWatermarks = parsed.evolveWatermarks ? parsed.evolveWatermarks : {};
+    // Backfill monotonic lastRev onto evolveRuns from evolveWatermarks for upgraded state files.
+    for (const wm of Object.values(evolveWatermarks)) {
+      if (wm && typeof wm.runId === "string" && typeof wm.lastRev === "number" && evolveRuns[wm.runId]) {
+        const rec = evolveRuns[wm.runId];
+        rec.lastRev = Math.max(typeof rec.lastRev === "number" ? rec.lastRev : -1, wm.lastRev);
       }
     }
     return {
@@ -396,6 +410,9 @@ export class StateStore {
       chats: parsed.chats ? parsed.chats : {},
       scopes: parsed.scopes ? parsed.scopes : {},
       sessions: parsed.sessions ? parsed.sessions : {},
+      evolveRuns,
+      evolveRunsOverflowed: Boolean(parsed.evolveRunsOverflowed),
+      evolveWatermarks,
     };
   }
 
@@ -505,16 +522,23 @@ export class StateStore {
         armedUntil: 0,
         armedCwd: "",
         activeCwd: defaultCwd,
+        activeEvolveRunId: "",
+        activeEvolveMode: "",
+        activeEvolveRepo: "",
         pickers: {},
         knownPickerIds: [],
         knownPickerIdsOverflowed: false,
         lastPickerMessageId: "",
       };
     }
-    if (!Array.isArray(this.data.scopes[scopeKey].knownPickerIds)) {
-      this.data.scopes[scopeKey].knownPickerIds = [];
+    const scope = this.data.scopes[scopeKey];
+    if (!Array.isArray(scope.knownPickerIds)) {
+      scope.knownPickerIds = [];
     }
-    return this.data.scopes[scopeKey];
+    if (typeof scope.activeEvolveRunId !== "string") scope.activeEvolveRunId = "";
+    if (typeof scope.activeEvolveMode !== "string") scope.activeEvolveMode = "";
+    if (typeof scope.activeEvolveRepo !== "string") scope.activeEvolveRepo = "";
+    return scope;
   }
 
   armScope(scopeKey, { ttlMs, cwd = "", defaultCwd = "" }) {
@@ -753,5 +777,377 @@ export class StateStore {
     return Object.values(this.data.sessions).sort(
       (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)
     );
+  }
+
+  #evolveWatermarkKey(scopeKey, runId) {
+    return `${scopeKey}:${runId}`;
+  }
+
+  #getActiveScopeRunIds() {
+    const activeRunIds = new Set();
+    for (const scope of Object.values(this.data.scopes)) {
+      if (scope?.activeEvolveRunId) activeRunIds.add(scope.activeEvolveRunId);
+    }
+    return activeRunIds;
+  }
+
+  #isProtectedEvolveRun(rec, activeRunIds = null) {
+    if (!rec) return false;
+    if (rec.pendingInit || rec.status === "active") return true;
+    if (rec.status === "release_ready" && activeRunIds?.has(rec.runId)) return true;
+    return false;
+  }
+
+  #backfillRunRevFromWatermark(wm) {
+    if (!wm || typeof wm.runId !== "string" || typeof wm.lastRev !== "number") return;
+    const rec = this.data.evolveRuns[wm.runId];
+    if (rec) {
+      rec.lastRev = Math.max(typeof rec.lastRev === "number" ? rec.lastRev : -1, wm.lastRev);
+    }
+  }
+
+  #pruneEvolveRecords(protectedRunIds = null) {
+    const activeRunIds = new Set(protectedRunIds || []);
+    for (const scope of Object.values(this.data.scopes)) {
+      if (scope?.activeEvolveRunId) activeRunIds.add(scope.activeEvolveRunId);
+    }
+
+    const wmEntries = Object.entries(this.data.evolveWatermarks);
+    if (wmEntries.length > MAX_EVOLVE_WATERMARKS) {
+      let wmOver = wmEntries.length - MAX_EVOLVE_WATERMARKS;
+      const evictable = wmEntries
+        .filter(([, wm]) => {
+          if (!wm) return true;
+          if (wm.pendingDelivery) return false;
+          if (wm.runId && activeRunIds.has(wm.runId)) return false;
+          return true;
+        })
+        .sort((a, b) => (a[1]?.updatedAt || 0) - (b[1]?.updatedAt || 0));
+      for (const [k, wm] of evictable) {
+        if (wmOver <= 0) break;
+        this.#backfillRunRevFromWatermark(wm);
+        delete this.data.evolveWatermarks[k];
+        wmOver -= 1;
+      }
+      if (wmOver > 0) {
+        const oldestWm = Object.entries(this.data.evolveWatermarks)
+          .filter(([, wm]) => !(wm?.runId && protectedRunIds?.has(wm.runId)))
+          .sort((a, b) => (a[1]?.updatedAt || 0) - (b[1]?.updatedAt || 0));
+        for (const [k, wm] of oldestWm) {
+          if (wmOver <= 0) break;
+          this.#backfillRunRevFromWatermark(wm);
+          delete this.data.evolveWatermarks[k];
+          wmOver -= 1;
+        }
+      }
+    }
+
+    const runEntries = Object.entries(this.data.evolveRuns);
+    if (runEntries.length > MAX_EVOLVE_RUNS) {
+      let over = runEntries.length - MAX_EVOLVE_RUNS;
+      let dropped = 0;
+      // Pass 1: Evict settled/stopped runs that are not referenced by any scope pointer.
+      const settledUnscoped = runEntries
+        .filter(([runId, rec]) => {
+          if (!rec) return true;
+          if (protectedRunIds?.has(runId)) return false;
+          if (activeRunIds.has(runId)) return false;
+          return !this.#isProtectedEvolveRun(rec, activeRunIds);
+        })
+        .sort((a, b) => (a[1]?.updatedAt || 0) - (b[1]?.updatedAt || 0));
+      for (const [runId] of settledUnscoped) {
+        if (over <= 0) break;
+        delete this.data.evolveRuns[runId];
+        over -= 1;
+        dropped += 1;
+      }
+      // Pass 2: Evict settled/stopped runs even if referenced by a scope pointer,
+      // while NEVER evicting any `pendingInit`, `status === "active"`, or scoped `release_ready` run!
+      if (over > 0) {
+        const settledAny = Object.entries(this.data.evolveRuns)
+          .filter(([runId, rec]) => {
+            if (!rec) return true;
+            if (protectedRunIds?.has(runId)) return false;
+            return !this.#isProtectedEvolveRun(rec, activeRunIds);
+          })
+          .sort((a, b) => (a[1]?.updatedAt || 0) - (b[1]?.updatedAt || 0));
+        for (const [runId] of settledAny) {
+          if (over <= 0) break;
+          delete this.data.evolveRuns[runId];
+          over -= 1;
+          dropped += 1;
+        }
+      }
+      if (dropped > 0) {
+        this.data.evolveRunsOverflowed = true;
+      }
+    }
+  }
+
+  canAcceptNewEvolveRun(runId, { reservedCount = 0 } = {}) {
+    const activeRunIds = this.#getActiveScopeRunIds();
+    const existing = runId ? this.data.evolveRuns[runId] : null;
+    if (existing && this.#isProtectedEvolveRun(existing, activeRunIds)) {
+      return true;
+    }
+    let protectedCount = 0;
+    for (const rec of Object.values(this.data.evolveRuns)) {
+      if (this.#isProtectedEvolveRun(rec, activeRunIds)) {
+        protectedCount += 1;
+      }
+    }
+    return protectedCount + Math.max(0, Number(reservedCount) || 0) < MAX_EVOLVE_RUNS;
+  }
+
+  updateExistingEvolveRun(runId, patch = {}) {
+    if (!runId || !this.data.evolveRuns[runId]) return null;
+    const existing = this.data.evolveRuns[runId];
+    const next = {
+      ...existing,
+      ...patch,
+      runId,
+      ownerScopeKey: existing.ownerScopeKey,
+      ownerOpenId: existing.ownerOpenId,
+      ownerChatType: existing.ownerChatType,
+      updatedAt: this.now(),
+    };
+    this.data.evolveRuns[runId] = next;
+    this.save();
+    return next;
+  }
+
+  pruneEvolveRecordsNow() {
+    this.#pruneEvolveRecords();
+    this.save();
+  }
+
+  hasEvolveRunsOverflowed() {
+    return Boolean(this.data.evolveRunsOverflowed);
+  }
+
+  deleteEvolveRun(runId) {
+    if (!runId || !this.data.evolveRuns[runId]) return;
+    delete this.data.evolveRuns[runId];
+    this.save();
+  }
+
+  restoreEvolveRun(runId, record) {
+    if (!runId) return;
+    if (!record) {
+      delete this.data.evolveRuns[runId];
+    } else {
+      this.data.evolveRuns[runId] = { ...record };
+    }
+    this.save();
+  }
+
+  registerEvolveRun(runId, patch = {}, { prune = true } = {}) {
+    if (!runId) return null;
+    const existing = this.data.evolveRuns[runId] || {
+      runId,
+      mode: "evolve",
+      ownerScopeKey: "",
+      ownerOpenId: "",
+      ownerChatType: "",
+      repo: "",
+      conversationId: "",
+      status: "active",
+      pendingInit: true,
+      stoppedByUser: false,
+      createdAt: this.now(),
+      updatedAt: this.now(),
+    };
+    const next = {
+      ...existing,
+      ...patch,
+      runId,
+      ownerScopeKey: existing.ownerScopeKey || patch.ownerScopeKey || "",
+      ownerOpenId: existing.ownerOpenId || patch.ownerOpenId || "",
+      ownerChatType: existing.ownerChatType || patch.ownerChatType || "",
+      repo: patch.repo || existing.repo || "",
+      updatedAt: this.now(),
+    };
+    this.data.evolveRuns[runId] = next;
+    if (prune) {
+      this.#pruneEvolveRecords(new Set([runId]));
+    }
+    this.save();
+    return next;
+  }
+
+  /**
+   * Atomically commit a new evolve run reservation + scope pointer + session reset in ONE save(),
+   * protecting `runId` from Pass-3 cap eviction and rolling back in-memory mutations if save() throws.
+   */
+  commitEvolveReservationAtomic(
+    scopeKey,
+    runId,
+    runPatch = {},
+    { clearSession = true, checkCapacity = true } = {}
+  ) {
+    if (!scopeKey || !runId) return null;
+    if (checkCapacity && !this.canAcceptNewEvolveRun(runId)) {
+      throw new Error("Active evolve run capacity reached (500/500).");
+    }
+    const prevScopeSnapshot = this.data.scopes[scopeKey]
+      ? JSON.parse(JSON.stringify(this.data.scopes[scopeKey]))
+      : null;
+    const prevRunsSnapshot = JSON.parse(JSON.stringify(this.data.evolveRuns));
+    const prevWatermarksSnapshot = JSON.parse(JSON.stringify(this.data.evolveWatermarks));
+    const prevOverflowed = Boolean(this.data.evolveRunsOverflowed);
+
+    try {
+      const scope = this.getScope(scopeKey);
+      if (clearSession) {
+        scope.activeConversationId = "";
+        scope.armedUntil = 0;
+        scope.armedCwd = "";
+        scope.lastPickerMessageId = "";
+      }
+      scope.activeEvolveRunId = runId;
+      scope.activeEvolveMode = runPatch.mode || "evolve";
+      scope.activeEvolveRepo = runPatch.repo || "";
+
+      const existing = this.data.evolveRuns[runId] || {
+        runId,
+        mode: "evolve",
+        ownerScopeKey: "",
+        ownerOpenId: "",
+        ownerChatType: "",
+        repo: "",
+        conversationId: "",
+        status: "active",
+        pendingInit: true,
+        stoppedByUser: false,
+        createdAt: this.now(),
+        updatedAt: this.now(),
+      };
+      const next = {
+        ...existing,
+        ...runPatch,
+        runId,
+        ownerScopeKey: existing.ownerScopeKey || runPatch.ownerScopeKey || scopeKey,
+        ownerOpenId: existing.ownerOpenId || runPatch.ownerOpenId || "",
+        ownerChatType: existing.ownerChatType || runPatch.ownerChatType || "",
+        repo: runPatch.repo || existing.repo || "",
+        updatedAt: this.now(),
+      };
+      this.data.evolveRuns[runId] = next;
+      this.#pruneEvolveRecords(new Set([runId]));
+      this.save();
+      return next;
+    } catch (err) {
+      if (prevScopeSnapshot) {
+        this.data.scopes[scopeKey] = prevScopeSnapshot;
+      } else {
+        delete this.data.scopes[scopeKey];
+      }
+      this.data.evolveRuns = prevRunsSnapshot;
+      this.data.evolveWatermarks = prevWatermarksSnapshot;
+      this.data.evolveRunsOverflowed = prevOverflowed;
+      throw err;
+    }
+  }
+
+  getEvolveRun(runId) {
+    if (!runId) return null;
+    return this.data.evolveRuns[runId] || null;
+  }
+
+  listEvolveRunsForScope(scopeKey) {
+    return Object.values(this.data.evolveRuns)
+      .filter((r) => r && r.ownerScopeKey === scopeKey)
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  }
+
+  setScopeActiveEvolve(scopeKey, { runId = "", mode = "", repo = "" } = {}) {
+    const scope = this.getScope(scopeKey);
+    scope.activeEvolveRunId = runId;
+    scope.activeEvolveMode = mode;
+    scope.activeEvolveRepo = repo;
+    this.save();
+    return scope;
+  }
+
+  clearScopeActiveEvolve(scopeKey) {
+    const scope = this.getScope(scopeKey);
+    scope.activeEvolveRunId = "";
+    scope.activeEvolveMode = "";
+    scope.activeEvolveRepo = "";
+    this.save();
+  }
+
+  getEvolveWatermark(scopeKey, runId) {
+    if (!scopeKey || !runId) return null;
+    const key = this.#evolveWatermarkKey(scopeKey, runId);
+    const wm = this.data.evolveWatermarks[key];
+    if (!wm) return null;
+    return {
+      runId: wm.runId || runId,
+      scopeKey: wm.scopeKey || scopeKey,
+      lastRev: typeof wm.lastRev === "number" ? wm.lastRev : -1,
+      baselineNotified: Boolean(wm.baselineNotified),
+      lastRoundNotified: Number(wm.lastRoundNotified) || 0,
+      lastPhaseNotified: wm.lastPhaseNotified || "",
+      lastVerifiedPreviewBundle: typeof wm.lastVerifiedPreviewBundle === "string" ? wm.lastVerifiedPreviewBundle : "",
+      lastVerifiedPreviewBundleAt: Number(wm.lastVerifiedPreviewBundleAt) || 0,
+      lastAppliedNotified: Boolean(wm.lastAppliedNotified),
+      alertsNotified: Array.isArray(wm.alertsNotified) ? [...wm.alertsNotified] : [],
+      pendingDelivery: wm.pendingDelivery || null,
+      updatedAt: wm.updatedAt || 0,
+    };
+  }
+
+  updateEvolveWatermark(scopeKey, runId, patch = {}) {
+    if (!scopeKey || !runId) return null;
+    const key = this.#evolveWatermarkKey(scopeKey, runId);
+    const existing = this.getEvolveWatermark(scopeKey, runId) || {
+      runId,
+      scopeKey,
+      lastRev: -1,
+      baselineNotified: false,
+      lastRoundNotified: 0,
+      lastPhaseNotified: "",
+      lastVerifiedPreviewBundle: "",
+      lastVerifiedPreviewBundleAt: 0,
+      lastAppliedNotified: false,
+      alertsNotified: [],
+      pendingDelivery: null,
+      updatedAt: this.now(),
+    };
+    const existingRun = this.data.evolveRuns[runId];
+    const runLastRev = typeof existingRun?.lastRev === "number" ? existingRun.lastRev : -1;
+    const nextLastRev = Math.max(
+      existing.lastRev,
+      runLastRev,
+      typeof patch.lastRev === "number" ? patch.lastRev : -1
+    );
+    const next = {
+      ...existing,
+      ...patch,
+      runId,
+      scopeKey,
+      lastRev: nextLastRev,
+      alertsNotified: Array.isArray(patch.alertsNotified)
+        ? patch.alertsNotified.slice(-64)
+        : existing.alertsNotified,
+      updatedAt: this.now(),
+    };
+    this.data.evolveWatermarks[key] = next;
+    if (existingRun && nextLastRev > runLastRev) {
+      existingRun.lastRev = nextLastRev;
+    }
+    this.#pruneEvolveRecords(new Set([runId]));
+    this.save();
+    return next;
+  }
+
+  getEvolveMinRev(scopeKey, runId) {
+    if (!runId) return -1;
+    const wm = scopeKey ? this.getEvolveWatermark(scopeKey, runId) : null;
+    const rec = this.getEvolveRun(runId);
+    const wmRev = typeof wm?.lastRev === "number" ? wm.lastRev : -1;
+    const recRev = typeof rec?.lastRev === "number" ? rec.lastRev : -1;
+    return Math.max(wmRev, recRev);
   }
 }

@@ -40,7 +40,14 @@ const requestId = input => {
   return input.requestId;
 };
 
-export const defaultStateRoot = () => path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "all-in-1-swarm-evolve");
+export const defaultStateRoot = () => {
+  const envDir = (process.env.EVOLVE_STATE_DIR || "").trim();
+  if (envDir) {
+    const expanded = envDir === "~" ? os.homedir() : envDir.startsWith("~/") ? path.join(os.homedir(), envDir.slice(2)) : envDir;
+    return path.resolve(expanded);
+  }
+  return path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "all-in-1-swarm-evolve");
+};
 
 function locate(repo, stateDir) {
   const directory = fs.realpathSync(repo);
@@ -888,7 +895,15 @@ function adjudicate(store, config, state, value) {
 export function resume(store, input) {
   const id = requestId(input);
   const result = store.mutate(id, ["resume", input], (config, state, tx) => {
-    if (state.phase === "RELEASE_READY" && exists(store.file("transactions", "apply.json"))) return applyTransition(store, config, state);
+    if (state.phase === "RELEASE_READY" && exists(store.file("transactions", "apply.json"))) {
+      requireThat(
+        input.noApplyRecovery !== true && process.env.EVOLVE_FEISHU_NO_APPLY_RECOVERY !== "1",
+        "APPLY_RECOVERY_REQUIRED",
+        "Explicit apply confirmation is required to recover an interrupted apply",
+        3
+      );
+      return applyTransition(store, config, state);
+    }
     if (finished.has(state.phase) || state.phase === "FINALIZING") return statusOf(config, state);
     const wasDeadlocked = state.phase === "PAUSED_DEADLOCK" || state.reason === "SPLIT_GENERATIONS";
     if (wasDeadlocked) adjudicate(store, config, state, input.adjudication);
@@ -967,6 +982,21 @@ function applyTransition(store, config, state, requested = null) {
 
 export function apply(store, input) {
   requireThat(isHash(input?.bundle), "INVALID_BUNDLE");
+  requireThat(
+    process.env.EVOLVE_FEISHU_BLOCK_APPLY !== "1",
+    "APPLY_CONFIRMATION_REQUIRED",
+    "Explicit Feishu apply confirmation is required before applying a bundle",
+    3
+  );
+  const approvedBundle = (process.env.EVOLVE_FEISHU_APPROVED_BUNDLE || "").trim();
+  if (approvedBundle) {
+    requireThat(
+      input.bundle === approvedBundle,
+      "BUNDLE_APPROVAL_MISMATCH",
+      "Requested bundle does not match the approved Feishu confirmation digest",
+      3
+    );
+  }
   return store.mutate(requestId(input), ["apply", input], (config, state) => applyTransition(store, config, state, input.bundle));
 }
 

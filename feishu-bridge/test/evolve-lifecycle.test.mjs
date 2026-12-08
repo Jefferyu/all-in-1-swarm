@@ -1,0 +1,1107 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { FeishuBridge } from "../lib/bridge.mjs";
+import {
+  buildEvolveAlertCard,
+  buildEvolveRoundCard,
+  buildEvolveRunPickerCard,
+  buildEvolveStartCard,
+  buildEvolveSummaryCardWithMeta,
+  measurePatchEnvelopeBytes,
+} from "../lib/cards.mjs";
+import { loadConfig } from "../lib/config.mjs";
+import {
+  canonicalJson,
+  computeEvolveProjectDir,
+  engineHash,
+  EvolveWatcher,
+  readEvolveRunPublic,
+} from "../lib/evolve-watcher.mjs";
+import { StateStore } from "../lib/state.mjs";
+
+function makeTempDir(prefix) {
+  return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+}
+
+function makeFakeLark() {
+  const sent = [];
+  const patched = [];
+  const replies = [];
+  const markdowns = [];
+  let seq = 1;
+  return {
+    sent,
+    patched,
+    replies,
+    markdowns,
+    async sendCard({ chatId, card, idempotencyKey }) {
+      const id = `om_card_${seq++}`;
+      sent.push({ id, chatId, card, idempotencyKey });
+      return { messageId: id };
+    },
+    async patchCard({ messageId, card }) {
+      patched.push({ messageId, card });
+      return { ok: true };
+    },
+    async replyCard({ messageId, card, replyInThread, idempotencyKey }) {
+      const id = `om_reply_${seq++}`;
+      replies.push({ id, messageId, card, replyInThread, idempotencyKey });
+      return { messageId: id };
+    },
+    async sendMarkdown({ chatId, markdown, idempotencyKey }) {
+      const id = `om_md_${seq++}`;
+      markdowns.push({ id, chatId, markdown, idempotencyKey });
+      return { messageId: id };
+    },
+  };
+}
+
+/**
+ * Create a realistic, cryptographically valid public evolve-engine run directory on disk.
+ */
+function writeMockEvolveRun({
+  evolveStateDir,
+  repo,
+  runId,
+  mode = "evolve",
+  goal = "Improve parser throughput without breaking schema",
+  phase = "ACTIVE",
+  reason = null,
+  rev = 0,
+  baselineScalar = 500_000,
+  rounds = [],
+  tickets = {},
+  history = null,
+  ledger = [],
+  lessons = [],
+  finalistArtifact = null,
+  finalistFiles = [{ path: "src/parser.mjs" }],
+  finalistHypothesis = "Vectorize token scanning loop and cache regex tables",
+  forgeManifest = false,
+  pendingApplyJournal = false,
+  splitStreak = 0,
+  usage = { evalCalls: 4, dispatches: 2, money: 1000, activeMs: 12_000 },
+  limits = { rounds: 6, attempts: 12, evalCalls: 40, dispatches: 20, money: 50_000, activeMs: 600_000, currency: "USD" },
+}) {
+  const loc = computeEvolveProjectDir(evolveStateDir, repo);
+  assert.ok(loc, "computeEvolveProjectDir should succeed");
+  const runDir = join(loc.projectDir, runId);
+  mkdirSync(runDir, { recursive: true, mode: 0o700 });
+
+  const contractHash = engineHash("contract", { runId, mode, goal });
+  const baselineArtifact = engineHash("artifact", ["baseline", runId]);
+  const baselineSnap = engineHash("snapshot", ["baseline", runId]);
+
+  const config = {
+    version: 1,
+    runId,
+    repo: loc.realRepo,
+    repoHash: loc.repoHash,
+    mode,
+    goal,
+    baseline: baselineSnap,
+    contractHash,
+    evaluation: {
+      tier: "deterministic",
+      coords: [
+        { id: "combined", source: "combined", field: "combined_score", direction: "max", low: "0", high: "1", hardFloor: null },
+        { id: "throughput", source: "metric", field: "ops_sec", direction: "max", low: "0", high: "1000", hardFloor: null },
+      ],
+      hiddenPrivateRef: engineHash("hidden", { secret: "DO_NOT_LEAK_REF" }),
+    },
+    release: {
+      endpoint: "throughput",
+      minimumGain: 10_000,
+      floors: {},
+      publicTarget: null,
+      hiddenPlanHash: engineHash("release-plan", { secret: "DO_NOT_LEAK_PLAN" }),
+    },
+    limits,
+  };
+
+  // Write a sentinel private file that MUST NEVER be read or leaked
+  mkdirSync(join(runDir, "private"), { recursive: true, mode: 0o700 });
+  writeFileSync(
+    join(runDir, "private", "inputs.json"),
+    JSON.stringify({ secretHoldoutCase: "TOP_SECRET_HOLDOUT_42", coordinatorKey: "deadbeef".repeat(8) }),
+    "utf8"
+  );
+
+  const hist = history || {
+    [baselineArtifact]: {
+      artifact: baselineArtifact,
+      snapshot: baselineSnap,
+      ticket: null,
+      parents: [],
+      round: 0,
+      bundle: null,
+      eval: null,
+      vector: { combined: baselineScalar, throughput: baselineScalar },
+      scalar: baselineScalar,
+      units: [],
+      changedBytes: 0,
+      status: "ADMITTED",
+    },
+  };
+
+  let bundleHash = "";
+  if (finalistArtifact && hist[finalistArtifact]) {
+    const fRec = hist[finalistArtifact];
+    const manifestBody = {
+      version: 1,
+      artifact: fRec.artifact,
+      baseline: baselineSnap,
+      snapshot: fRec.snapshot,
+      contract: contractHash,
+      ticket: fRec.ticket,
+      hypothesis: finalistHypothesis,
+      files: finalistFiles.map((f) => ({ path: f.path, before: baselineSnap, after: fRec.snapshot })),
+      members: [],
+    };
+    bundleHash = engineHash("bundle", manifestBody);
+    fRec.bundle = bundleHash;
+    const bundleDir = join(runDir, "bundles", bundleHash);
+    mkdirSync(bundleDir, { recursive: true, mode: 0o700 });
+    const manifestToWrite = forgeManifest
+      ? { ...manifestBody, hypothesis: "FORGED_HYPOTHESIS", content_sha256: bundleHash }
+      : { ...manifestBody, content_sha256: bundleHash };
+    writeFileSync(join(bundleDir, "manifest.json"), canonicalJson(manifestToWrite), "utf8");
+  }
+
+  if (pendingApplyJournal) {
+    mkdirSync(join(runDir, "transactions"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(runDir, "transactions", "apply.json"), JSON.stringify({ artifact: finalistArtifact }), "utf8");
+  }
+
+  const admitted = Object.values(hist)
+    .filter((c) => c.status === "ADMITTED")
+    .map((c) => c.artifact);
+
+  const state = {
+    version: 1,
+    config: contractHash,
+    rev,
+    phase,
+    reason,
+    round: rounds.length,
+    nextAttempt: Object.keys(tickets).length,
+    activeTicket: null,
+    tickets,
+    history: hist,
+    archive: {
+      baseline: baselineArtifact,
+      admitted,
+      front: admitted,
+      winners: {},
+      islands: [],
+    },
+    rounds,
+    ledger,
+    lessons,
+    usage,
+    reserved: { evalCalls: 0, dispatches: 0, money: 0, activeMs: 0 },
+    splitStreak,
+    finalist: finalistArtifact,
+    hiddenReceipt: engineHash("hidden-receipt", { secret: "DO_NOT_LEAK_RECEIPT" }),
+    applied: phase === "APPLIED" ? { artifact: finalistArtifact, bundle: bundleHash } : null,
+  };
+
+  writeFileSync(join(runDir, "config.json"), canonicalJson(config), "utf8");
+  writeFileSync(join(runDir, "state.json"), canonicalJson(state), "utf8");
+
+  return { runDir, baselineArtifact, bundleHash, contractHash };
+}
+
+test("EvolveWatcher enforces public-only reads, real manifest verification, symlink guard, rev rollback, and crash-safe dedup", async () => {
+  const root = makeTempDir("evo-watch-");
+  const repo = join(root, "repo");
+  const evolveStateDir = join(root, "evolve-state");
+  mkdirSync(repo, { recursive: true });
+
+  try {
+    const runId = "evo-verify-1";
+    const t1Id = engineHash("ticket", ["t1"]);
+    const c1Art = engineHash("artifact", ["c1"]);
+    const c1Snap = engineHash("snapshot", ["c1"]);
+    const baseArt = engineHash("artifact", ["baseline", runId]);
+    const baseSnap = engineHash("snapshot", ["baseline", runId]);
+
+    const hist = {
+      [baseArt]: {
+        artifact: baseArt,
+        snapshot: baseSnap,
+        ticket: null,
+        round: 0,
+        vector: { combined: 500_000, throughput: 500_000 },
+        scalar: 500_000,
+        units: [],
+        changedBytes: 0,
+        status: "ADMITTED",
+      },
+      [c1Art]: {
+        artifact: c1Art,
+        snapshot: c1Snap,
+        ticket: t1Id,
+        round: 0,
+        vector: { combined: 720_000, throughput: 760_000 },
+        scalar: 720_000,
+        units: ["parser.mjs"],
+        changedBytes: 240,
+        status: "ADMITTED",
+      },
+    };
+    const tickets = {
+      [t1Id]: {
+        id: t1Id,
+        ordinal: 0,
+        round: 0,
+        status: "ADMITTED",
+        hypothesis: "Replace regex loop with charCode switch",
+        artifact: c1Art,
+      },
+    };
+    const rounds = [
+      { number: 0, tickets: [t1Id], best: 720_000, hv: 680_000, material: true, split: false },
+    ];
+
+    // 1. Forged manifest must fail verification
+    writeMockEvolveRun({
+      evolveStateDir,
+      repo,
+      runId,
+      phase: "RELEASE_READY",
+      rev: 3,
+      history: JSON.parse(JSON.stringify(hist)),
+      tickets,
+      rounds,
+      finalistArtifact: c1Art,
+      forgeManifest: true,
+    });
+    const forgedRead = readEvolveRunPublic(evolveStateDir, repo, runId);
+    assert.equal(forgedRead.ok, true);
+    assert.equal(forgedRead.snapshot.finalist.manifestVerified, false);
+    assert.equal(forgedRead.snapshot.finalist.contentSha256, "");
+    // Ensure zero private / host path leakage in projected snapshot
+    const serializedSnap = JSON.stringify(forgedRead.snapshot);
+    assert.ok(!serializedSnap.includes("TOP_SECRET_HOLDOUT_42"));
+    assert.ok(!serializedSnap.includes("DO_NOT_LEAK"));
+    assert.ok(!serializedSnap.includes(evolveStateDir));
+    assert.ok(!serializedSnap.includes(repo));
+
+    // 2. Valid manifest passes verification
+    const { bundleHash, runDir } = writeMockEvolveRun({
+      evolveStateDir,
+      repo,
+      runId,
+      phase: "RELEASE_READY",
+      rev: 4,
+      history: JSON.parse(JSON.stringify(hist)),
+      tickets,
+      rounds,
+      finalistArtifact: c1Art,
+      forgeManifest: false,
+    });
+    const validRead = readEvolveRunPublic(evolveStateDir, repo, runId);
+    assert.equal(validRead.ok, true);
+    assert.equal(validRead.snapshot.finalist.manifestVerified, true);
+    assert.equal(validRead.snapshot.finalist.contentSha256, bundleHash);
+    assert.deepEqual(validRead.snapshot.finalist.files, [{ path: "src/parser.mjs" }]);
+
+    // 3. EvolveWatcher delivery failure holds watermark, retries, and restart does not duplicate!
+    let failFirstRound = true;
+    const delivered = [];
+    let savedWm = null;
+    const watcher1 = new EvolveWatcher({
+      evolveStateDir,
+      repo,
+      runId,
+      pollIntervalMs: 50,
+      onMilestone: async (m) => {
+        if (m.kind === "round" && failFirstRound) {
+          failFirstRound = false;
+          throw new Error("Simulated Feishu 429");
+        }
+        delivered.push(m.kind);
+      },
+      onWatermark: (wm) => {
+        savedWm = wm;
+      },
+    });
+    await watcher1.flush({ ignoreBackoff: true });
+    // Baseline succeeded, round threw -> finish must NOT have fired yet
+    assert.deepEqual(delivered, ["baseline"]);
+    assert.equal(savedWm.baselineNotified, true);
+    assert.equal(savedWm.lastRoundNotified, 0);
+
+    // Retry flush delivers both round and finish (atomic closeRound -> completeRelease!)
+    await watcher1.flush({ ignoreBackoff: true });
+    assert.deepEqual(delivered, ["baseline", "round", "finish"]);
+    assert.equal(savedWm.lastRoundNotified, 1);
+    assert.equal(savedWm.lastPhaseNotified, "RELEASE_READY");
+    await watcher1.stop();
+
+    // 4. Restarted watcher with persisted watermark emits ZERO duplicate cards
+    const dupDelivered = [];
+    const watcher2 = new EvolveWatcher({
+      evolveStateDir,
+      repo,
+      runId,
+      initialWatermark: savedWm,
+      pollIntervalMs: 50,
+      onMilestone: async (m) => {
+        dupDelivered.push(m.kind);
+      },
+    });
+    await watcher2.flush({ ignoreBackoff: true });
+    assert.deepEqual(dupDelivered, []);
+
+    // 5. Rev rollback triggers onError and preserves watermark
+    writeMockEvolveRun({
+      evolveStateDir,
+      repo,
+      runId,
+      phase: "ACTIVE",
+      rev: 1, // rollback from 4 -> 1!
+      history: JSON.parse(JSON.stringify(hist)),
+      tickets,
+      rounds,
+    });
+    const errors = [];
+    watcher2.onError = (err) => errors.push(err.message);
+    await watcher2.flush({ ignoreBackoff: true });
+    assert.ok(errors.some((e) => /rev rollback/i.test(e)));
+    await watcher2.stop();
+
+    // 6. Symlinked state.json is rejected
+    const outsideFile = join(root, "evil.json");
+    writeFileSync(outsideFile, "{}", "utf8");
+    rmSync(join(runDir, "state.json"));
+    symlinkSync(outsideFile, join(runDir, "state.json"));
+    const symlinkRead = readEvolveRunPublic(evolveStateDir, repo, runId);
+    assert.equal(symlinkRead.ok, false);
+    assert.match(symlinkRead.integrityError, /symlink|non-regular/i);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Evolve Card 2.0 builders strictly obey <= 24KB & <= 3 tags and protect full 64-char digest + apply command at 4096B", () => {
+  const fullSha = "a1b2c3d4".repeat(8);
+  const manyFiles = Array.from({ length: 40 }, (_, i) => ({ path: `src/module_${i}/very_long_component_name_${i}.mjs` }));
+  const snap = {
+    runId: "evo-budget-test-01",
+    mode: "evolve",
+    goal: "Optimize " + "parser throughput ".repeat(40),
+    repoLabel: "demo-repo",
+    phase: "RELEASE_READY",
+    reason: "ROUND_LIMIT",
+    completedRounds: 4,
+    maxRounds: 6,
+    attempts: 8,
+    maxAttempts: 12,
+    tier: "deterministic",
+    endpoint: "throughput",
+    combinedId: "combined",
+    baseline: { artifact: "0".repeat(64), admitted: true, scalar: 500_000, endpointScore: 450_000 },
+    best: { scalar: 845_000, endpointScore: 880_000, hv: 790_000 },
+    frontierCount: 3,
+    totalAdmitted: 4,
+    rounds: [
+      { number: 1, best: 600_000, prevBest: 500_000, deltaFromPrev: 100_000, deltaFromBaseline: 100_000, hv: 550_000, material: true, split: false, admittedCount: 1, rejectedCount: 1, vetoedCount: 0, topAdmitted: { artifact: "1".repeat(64), scalar: 600_000, hypothesis: "Fast path " + "x".repeat(300), units: ["a.mjs"] }, vetoReasons: [] },
+      { number: 2, best: 720_000, prevBest: 600_000, deltaFromPrev: 120_000, deltaFromBaseline: 220_000, hv: 660_000, material: true, split: false, admittedCount: 1, rejectedCount: 0, vetoedCount: 0, topAdmitted: { artifact: "2".repeat(64), scalar: 720_000, hypothesis: "Inline lexer", units: ["b.mjs"] }, vetoReasons: [] },
+      { number: 3, best: 720_000, prevBest: 720_000, deltaFromPrev: 0, deltaFromBaseline: 220_000, hv: 660_000, material: false, split: true, admittedCount: 0, rejectedCount: 1, vetoedCount: 1, topAdmitted: null, vetoReasons: ["INV_SCHEMA: preserve field order"] },
+      { number: 4, best: 845_000, prevBest: 720_000, deltaFromPrev: 125_000, deltaFromBaseline: 345_000, hv: 790_000, material: true, split: false, admittedCount: 2, rejectedCount: 0, vetoedCount: 0, topAdmitted: { artifact: "4".repeat(64), scalar: 845_000, hypothesis: "Zero-copy buffer slicing", units: ["c.mjs"] }, vetoReasons: [] },
+    ],
+    disputedRules: ["INV_SCHEMA"],
+    splitStreak: 2,
+    missingEvidence: 1,
+    usage: { evalCalls: 28, dispatches: 14, money: 12_000, activeMs: 120_000 },
+    limits: { rounds: 6, attempts: 12, evalCalls: 40, dispatches: 20, money: 50_000, activeMs: 600_000, currency: "USD" },
+    budgetPct: 82,
+    finalist: {
+      artifact: "4".repeat(64),
+      scalar: 845_000,
+      endpointScore: 880_000,
+      changedBytes: 1420,
+      units: ["c.mjs"],
+      hypothesis: "Zero-copy buffer slicing " + "detail ".repeat(80),
+      bundle: fullSha,
+      manifestVerified: true,
+      contentSha256: fullSha,
+      files: manyFiles,
+    },
+    topLessons: [
+      { kind: "gain", unit: "c.mjs", signal: "throughput", action: "Zero-copy buffer slicing avoided GC churn" },
+    ],
+  };
+
+  for (const card of [
+    buildEvolveStartCard(snap),
+    buildEvolveRoundCard(snap, { missedCount: 2 }),
+    buildEvolveAlertCard(snap, { alertType: "PAUSED_DEADLOCK" }),
+    buildEvolveAlertCard(snap, { alertType: "WAITING_VERIFIER" }),
+    buildEvolveAlertCard(snap, { alertType: "BUDGET_80" }),
+    buildEvolveRunPickerCard([snap, { ...snap, runId: "evo-budget-test-02" }]),
+  ]) {
+    assert.ok(measurePatchEnvelopeBytes(card) <= 24_576);
+    assert.ok((card.header.text_tag_list || []).length <= 3);
+  }
+
+  // Tight 4096B summary card MUST still preserve full 64-char content_sha256, runId, and apply command!
+  const tight = buildEvolveSummaryCardWithMeta(snap, { maxCardBytes: 4096 });
+  assert.ok(measurePatchEnvelopeBytes(tight.card) <= 4096);
+  assert.ok((tight.card.header.text_tag_list || []).length <= 3);
+  assert.equal(tight.pathsTruncated, true);
+  const tightStr = JSON.stringify(tight.card);
+  assert.ok(tightStr.includes(fullSha), "full 64-char content_sha256 must be preserved");
+  assert.ok(tightStr.includes("/all-in-1-swarm-evolve apply --run evo-budget-test-01"), "standalone apply command must be preserved");
+});
+
+test("FeishuBridge full evolve lifecycle: interview -> baseline -> rounds -> summary & best pick -> status/apply/deadlock/group isolation", async () => {
+  const root = makeTempDir("evo-e2e-");
+  const repo = join(root, "repo");
+  const stateDir = join(root, "bridge-state");
+  const evolveStateDir = join(root, "evolve-state");
+  const agyHome = join(root, "agy-home");
+  mkdirSync(repo, { recursive: true });
+  mkdirSync(agyHome, { recursive: true });
+
+  const config = loadConfig({
+    env: {
+      FEISHU_ALLOWED_OPEN_IDS: "ou_owner1",
+      FEISHU_ALLOW_GROUPS: "true",
+      FEISHU_ALLOWED_CHAT_IDS: "oc_dm0001,oc_grp0001",
+      FEISHU_BOT_OPEN_ID: "ou_bot999",
+      FEISHU_DEFAULT_CWD: repo,
+      FEISHU_STATE_DIR: stateDir,
+      EVOLVE_STATE_DIR: evolveStateDir,
+      AGY_HOME: agyHome,
+      FEISHU_EVOLVE_POLL_MS: "200",
+      FEISHU_CARD_PATCH_INTERVAL_MS: "500",
+      FEISHU_POST_TURN_WATCH_MS: "500",
+    },
+    homeDir: root,
+    cwd: repo,
+  });
+  assert.deepEqual(config.errors, []);
+
+  const lark = makeFakeLark();
+  const capturedTurns = [];
+  let reservedRunId = "";
+  let finalBundleHash = "";
+
+  const bridge = new FeishuBridge(config, {
+    larkClient: lark,
+    includeCliTitles: false,
+    runAgyTurnImpl: async ({ prompt, conversationId, env, onInit }) => {
+      capturedTurns.push({
+        prompt,
+        conversationId,
+        evolveStateDirEnv: env.EVOLVE_STATE_DIR,
+        noApplyRecoveryEnv: env.EVOLVE_FEISHU_NO_APPLY_RECOVERY,
+        blockApplyEnv: env.EVOLVE_FEISHU_BLOCK_APPLY,
+        approvedBundleEnv: env.EVOLVE_FEISHU_APPROVED_BUNDLE,
+      });
+      const cid = conversationId || "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+      onInit?.({ conversationId: cid });
+
+      // Turn 1: Interview prompt (no state.json written yet)
+      if (capturedTurns.length === 1) {
+        const m = prompt.match(/--run\s+([A-Za-z0-9_.-]+)/);
+        assert.ok(m, "Pre-reserved --run ID must be injected into initial prompt");
+        reservedRunId = m[1];
+        return {
+          conversationId: cid,
+          status: "SUCCESS",
+          response: "1. Confirm mutable file (`src/parser.mjs`)?\n2. Confirm target metric (`ops_sec`)?",
+          durationSeconds: 1,
+        };
+      }
+
+      // Turn 2: Plain-text interview reply -> init + Round 1 + Round 2 + RELEASE_READY!
+      if (capturedTurns.length === 2) {
+        assert.equal(conversationId, cid, "Interview reply must continue the exact same conversation");
+        const baseArt = engineHash("artifact", ["baseline", reservedRunId]);
+        const baseSnap = engineHash("snapshot", ["baseline", reservedRunId]);
+        const t1 = engineHash("ticket", ["t1"]);
+        const c1 = engineHash("artifact", ["c1"]);
+        const c1Snap = engineHash("snapshot", ["c1"]);
+        const hist = {
+          [baseArt]: { artifact: baseArt, snapshot: baseSnap, ticket: null, round: 0, vector: { combined: 500_000, throughput: 500_000 }, scalar: 500_000, units: [], changedBytes: 0, status: "ADMITTED" },
+        };
+
+        // Baseline frozen (rev 0)
+        writeMockEvolveRun({ evolveStateDir, repo, runId: reservedRunId, phase: "ACTIVE", rev: 0, history: JSON.parse(JSON.stringify(hist)) });
+        await new Promise((r) => setTimeout(r, 260));
+
+        // Round 1 closes (rev 2)
+        hist[c1] = { artifact: c1, snapshot: c1Snap, ticket: t1, round: 0, vector: { combined: 780_000, throughput: 820_000 }, scalar: 780_000, units: ["src/parser.mjs"], changedBytes: 180, status: "ADMITTED" };
+        const tickets = { [t1]: { id: t1, ordinal: 0, round: 0, status: "ADMITTED", hypothesis: "Fast charCode tokenizer", artifact: c1 } };
+        const rounds = [{ number: 0, tickets: [t1], best: 780_000, hv: 750_000, material: true, split: false }];
+        const { bundleHash } = writeMockEvolveRun({
+          evolveStateDir,
+          repo,
+          runId: reservedRunId,
+          phase: "RELEASE_READY",
+          reason: "PUBLIC_TARGET",
+          rev: 2,
+          history: hist,
+          tickets,
+          rounds,
+          finalistArtifact: c1,
+          finalistFiles: [{ path: "src/parser.mjs" }],
+        });
+        finalBundleHash = bundleHash;
+        await new Promise((r) => setTimeout(r, 260));
+
+        return {
+          conversationId: cid,
+          status: "SUCCESS",
+          response: "Evolution run reached RELEASE_READY. Review the Best Pick card below.",
+          durationSeconds: 3,
+        };
+      }
+
+      // Turn 3: apply command
+      return {
+        conversationId: cid,
+        status: "SUCCESS",
+        response: "Please confirm applying bundle.",
+        durationSeconds: 1,
+      };
+    },
+  });
+
+  try {
+    // Turn 1: Start evolve in DM
+    await bridge.handleIncomingEvent({
+      message_id: "m_evo_1",
+      chat_id: "oc_dm0001",
+      chat_type: "p2p",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/all-in-1-swarm-evolve Improve parser throughput",
+    });
+    const run1 = bridge.activeRuns.get("default:oc_dm0001:ou_owner1");
+    if (run1?.completionPromise) await run1.completionPromise;
+
+    assert.ok(reservedRunId.startsWith("evo-"));
+    assert.equal(capturedTurns[0].evolveStateDirEnv, evolveStateDir);
+    // Final card of Turn 1 should be orange ACTION NEEDED (waiting_input) for interview!
+    const turn1Final = lark.sent[lark.sent.length - 1];
+    assert.equal(turn1Final.card.header.template, "orange");
+    assert.match(JSON.stringify(turn1Final.card), /ACTION NEEDED/);
+
+    // Turn 2: Plain-text interview reply
+    const sentBeforeTurn2 = lark.sent.length;
+    await bridge.handleIncomingEvent({
+      message_id: "m_evo_2",
+      chat_id: "oc_dm0001",
+      chat_type: "p2p",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: "1. Yes src/parser.mjs 2. Yes ops_sec",
+    });
+    const run2 = bridge.activeRuns.get("default:oc_dm0001:ou_owner1");
+    if (run2?.completionPromise) await run2.completionPromise;
+
+    const turn2Cards = lark.sent.slice(sentBeforeTurn2).map((s) => s.card);
+    const titles = turn2Cards.map((c) => c.header.title.content);
+    assert.ok(titles.some((t) => t.includes("Baseline Frozen")), `Expected Baseline Frozen card, got: ${titles}`);
+    assert.ok(titles.some((t) => t.includes("Round 1/6")), `Expected Round 1/6 card, got: ${titles}`);
+    // Final Summary & Best Pick card MUST be the VERY LAST card (right above mobile keyboard!)
+    const lastCard = turn2Cards[turn2Cards.length - 1];
+    assert.match(lastCard.header.title.content, /RELEASE READY/);
+    const lastCardStr = JSON.stringify(lastCard);
+    assert.ok(lastCardStr.includes(finalBundleHash), "Best Pick must show full 64-char content_sha256");
+    assert.ok(lastCardStr.includes("src/parser.mjs"), "Best Pick must list changed file path");
+    assert.ok(lastCardStr.includes(`/all-in-1-swarm-evolve apply --run ${reservedRunId}`), "Must show explicit apply command");
+
+    // Instant `status` without --run uses active run tracking with ZERO agy spawn!
+    const turnsBeforeStatus = capturedTurns.length;
+    const cardsBeforeStatus = lark.sent.length;
+    await bridge.handleIncomingEvent({
+      message_id: "m_evo_3",
+      chat_id: "oc_dm0001",
+      chat_type: "p2p",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/all-in-1-swarm-evolve status",
+    });
+    assert.equal(capturedTurns.length, turnsBeforeStatus, "status must not spawn agy");
+    assert.equal(lark.sent.length, cardsBeforeStatus + 1);
+    assert.match(lark.sent[lark.sent.length - 1].card.header.title.content, /RELEASE READY/);
+
+    // Cross-scope isolation: group chat cannot access DM's owned runId
+    const cardsBeforeGrp = lark.sent.length;
+    await bridge.handleIncomingEvent({
+      message_id: "m_grp_1",
+      chat_id: "oc_grp0001",
+      chat_type: "group",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: `@_user_1 /all-in-1-swarm-evolve status --run ${reservedRunId}`,
+      mentions: [{ id: "ou_bot999", key: "@_user_1", name: "Bot" }],
+    });
+    assert.equal(lark.sent.length, cardsBeforeGrp + 1);
+    assert.match(lark.sent[lark.sent.length - 1].card.header.title.content, /Run Not Accessible/);
+
+    // Mode mismatch check: optimize resume against evolve run is rejected cleanly
+    const cardsBeforeMismatch = lark.sent.length;
+    await bridge.handleIncomingEvent({
+      message_id: "m_evo_4",
+      chat_id: "oc_dm0001",
+      chat_type: "p2p",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: `/all-in-1-swarm-optimize resume --run ${reservedRunId}`,
+    });
+    assert.equal(lark.sent.length, cardsBeforeMismatch + 1);
+    assert.match(lark.sent[lark.sent.length - 1].card.header.title.content, /Mode Mismatch/);
+
+    // Interrupted apply.json guard blocks silent `resume`!
+    mkdirSync(join(computeEvolveProjectDir(evolveStateDir, repo).projectDir, reservedRunId, "transactions"), { recursive: true });
+    writeFileSync(
+      join(computeEvolveProjectDir(evolveStateDir, repo).projectDir, reservedRunId, "transactions", "apply.json"),
+      JSON.stringify({ artifact: "abc" }),
+      "utf8"
+    );
+    const cardsBeforeResumeGuard = lark.sent.length;
+    await bridge.handleIncomingEvent({
+      message_id: "m_evo_5",
+      chat_id: "oc_dm0001",
+      chat_type: "p2p",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/all-in-1-swarm-evolve resume",
+    });
+    assert.equal(lark.sent.length, cardsBeforeResumeGuard + 1);
+    assert.match(lark.sent[lark.sent.length - 1].card.header.title.content, /Interrupted Apply Recovery Required/);
+
+    // `apply` without --run auto-injects --run <reservedRunId> and binds verified bundle digest
+    await bridge.handleIncomingEvent({
+      message_id: "m_evo_6",
+      chat_id: "oc_dm0001",
+      chat_type: "p2p",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/all-in-1-swarm-evolve apply",
+    });
+    const run3 = bridge.activeRuns.get("default:oc_dm0001:ou_owner1");
+    if (run3?.completionPromise) await run3.completionPromise;
+    assert.ok(capturedTurns[2].prompt.startsWith(`/all-in-1-swarm-evolve apply --run ${reservedRunId}`));
+    assert.ok(capturedTurns[2].prompt.includes(finalBundleHash), "apply prompt must bind verified bundle digest");
+    // Engine-level env guards: non-apply turns block apply; apply turn binds exact approved digest!
+    assert.equal(capturedTurns[0].noApplyRecoveryEnv, "1");
+    assert.equal(capturedTurns[0].blockApplyEnv, "1");
+    assert.equal(capturedTurns[2].noApplyRecoveryEnv, "1");
+    assert.equal(capturedTurns[2].blockApplyEnv, "0");
+    assert.equal(capturedTurns[2].approvedBundleEnv, finalBundleHash);
+
+    // Non-existent `--run typo-999` must NOT say Interview In Progress, mutate StateStore, or spawn agy!
+    const turnsBeforeTypo = capturedTurns.length;
+    const cardsBeforeTypo = lark.sent.length;
+    await bridge.handleIncomingEvent({
+      message_id: "m_evo_typo_1",
+      chat_id: "oc_dm0001",
+      chat_type: "p2p",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/all-in-1-swarm-evolve status --run typo-999",
+    });
+    assert.match(lark.sent[lark.sent.length - 1].card.header.title.content, /No Evolution Run Found/);
+    await bridge.handleIncomingEvent({
+      message_id: "m_evo_typo_2",
+      chat_id: "oc_dm0001",
+      chat_type: "p2p",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/all-in-1-swarm-evolve apply --run typo-999",
+    });
+    assert.match(lark.sent[lark.sent.length - 1].card.header.title.content, /Evolution Run Not Found/);
+    assert.equal(capturedTurns.length, turnsBeforeTypo);
+    assert.equal(bridge.state.getEvolveRun("typo-999"), null);
+    assert.equal(lark.sent.length, cardsBeforeTypo + 2);
+
+    // Restart persistence: StateStore retains activeEvolveRunId & evolveWatermarks
+    const reloaded = new StateStore(stateDir);
+    assert.equal(reloaded.getScope("default:oc_dm0001:ou_owner1").activeEvolveRunId, reservedRunId);
+    const wm = reloaded.getEvolveWatermark("default:oc_dm0001:ou_owner1", reservedRunId);
+    assert.equal(wm.baselineNotified, true);
+    assert.equal(wm.lastRoundNotified, 1);
+    assert.equal(wm.lastPhaseNotified, "RELEASE_READY");
+  } finally {
+    await bridge.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("FeishuBridge rejects busy `evolve stop` immediately and includes durable stop/resume hints on standalone `/stop`", async () => {
+  const root = makeTempDir("evo-stop-");
+  const repo = join(root, "repo");
+  const stateDir = join(root, "bridge-state");
+  const evolveStateDir = join(root, "evolve-state");
+  const agyHome = join(root, "agy-home");
+  mkdirSync(repo, { recursive: true });
+  mkdirSync(agyHome, { recursive: true });
+
+  const config = loadConfig({
+    env: {
+      FEISHU_ALLOWED_OPEN_IDS: "ou_owner1",
+      FEISHU_DEFAULT_CWD: repo,
+      FEISHU_STATE_DIR: stateDir,
+      EVOLVE_STATE_DIR: evolveStateDir,
+      AGY_HOME: agyHome,
+      FEISHU_EVOLVE_POLL_MS: "200",
+    },
+    homeDir: root,
+    cwd: repo,
+  });
+
+  const lark = makeFakeLark();
+  let releaseTurn = null;
+  let startedResolve = null;
+  const startedPromise = new Promise((r) => {
+    startedResolve = r;
+  });
+
+  const bridge = new FeishuBridge(config, {
+    larkClient: lark,
+    includeCliTitles: false,
+    runAgyTurnImpl: async ({ prompt, signal, onInit }) => {
+      onInit?.({ conversationId: "11111111-2222-3333-4444-555555555555" });
+      const m = prompt.match(/--run\s+([A-Za-z0-9_.-]+)/);
+      writeMockEvolveRun({ evolveStateDir, repo, runId: m[1], phase: "ACTIVE", rev: 0 });
+      startedResolve();
+      await new Promise((resolve) => {
+        releaseTurn = resolve;
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      return {
+        conversationId: "11111111-2222-3333-4444-555555555555",
+        status: signal.aborted ? "STOPPED" : "SUCCESS",
+        aborted: signal.aborted,
+        response: "",
+        durationSeconds: 1,
+      };
+    },
+  });
+
+  try {
+    const startP = bridge.handleIncomingEvent({
+      message_id: "m_stop_1",
+      chat_id: "oc_dm0001",
+      chat_type: "p2p",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/all-in-1-swarm-evolve Improve latency",
+    });
+    await startedPromise;
+
+    // Sending `/all-in-1-swarm-evolve stop` while busy must reply immediately with orange notice!
+    const beforeBusyStop = lark.sent.length;
+    await bridge.handleIncomingEvent({
+      message_id: "m_stop_2",
+      chat_id: "oc_dm0001",
+      chat_type: "p2p",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/all-in-1-swarm-evolve stop",
+    });
+    assert.ok(lark.sent.length > beforeBusyStop);
+    const busyNotice = lark.sent[lark.sent.length - 1];
+    assert.match(busyNotice.card.header.title.content, /Active Turn Running/);
+
+    // Standalone `/stop` aborts turn and includes copyable durable stop/resume hints!
+    const beforeStop = lark.sent.length;
+    await bridge.handleIncomingEvent({
+      message_id: "m_stop_3",
+      chat_id: "oc_dm0001",
+      chat_type: "p2p",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/stop",
+    });
+    const stopNotice = lark.sent.slice(beforeStop).find((s) => s.card.header.title.content.includes("Stopping Active Turn"));
+    assert.ok(stopNotice, "Expected Stopping Active Turn notice");
+    const stopBody = JSON.stringify(stopNotice.card);
+    assert.match(stopBody, /\/all-in-1-swarm-evolve stop --run evo-/);
+    assert.match(stopBody, /\/all-in-1-swarm-evolve resume --run evo-/);
+
+    await startP;
+    if (releaseTurn) releaseTurn();
+  } finally {
+    await bridge.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("EvolveWatcher emits second STOPPED card after STOPPED -> ACTIVE -> STOPPED and summary card hides apply on forged manifest", async () => {
+  const root = makeTempDir("evo-stop-resume-");
+  const repo = join(root, "repo");
+  const evolveStateDir = join(root, "evolve-state");
+  mkdirSync(repo, { recursive: true });
+
+  try {
+    const runId = "evo-re-stop-1";
+    const delivered = [];
+    writeMockEvolveRun({ evolveStateDir, repo, runId, phase: "STOPPED", rev: 1 });
+
+    const watcher = new EvolveWatcher({
+      evolveStateDir,
+      repo,
+      runId,
+      pollIntervalMs: 50,
+      onMilestone: async (m) => {
+        delivered.push(`${m.kind}:${m.phase || ""}`);
+      },
+    });
+    await watcher.flush({ ignoreBackoff: true });
+    assert.deepEqual(delivered, ["baseline:", "finish:STOPPED"]);
+
+    // Resume to ACTIVE (clears lastPhaseNotified)
+    writeMockEvolveRun({ evolveStateDir, repo, runId, phase: "ACTIVE", rev: 2 });
+    await watcher.flush({ ignoreBackoff: true });
+    assert.equal(watcher.getWatermark().lastPhaseNotified, "");
+
+    // Second STOPPED must emit a second finish:STOPPED card!
+    writeMockEvolveRun({ evolveStateDir, repo, runId, phase: "STOPPED", rev: 3 });
+    await watcher.flush({ ignoreBackoff: true });
+    assert.deepEqual(delivered, ["baseline:", "finish:STOPPED", "finish:STOPPED"]);
+    await watcher.stop();
+
+    // Summary card must NOT offer apply when manifestVerified is false
+    const forgedSummary = buildEvolveSummaryCardWithMeta({
+      runId: "evo-forged",
+      mode: "evolve",
+      repoLabel: "repo",
+      phase: "RELEASE_READY",
+      completedRounds: 1,
+      maxRounds: 4,
+      baseline: { scalar: 500_000, endpointScore: 500_000 },
+      best: { scalar: 700_000, endpointScore: 700_000 },
+      finalist: {
+        artifact: "a".repeat(64),
+        scalar: 700_000,
+        endpointScore: 700_000,
+        bundle: "b".repeat(64),
+        manifestVerified: false,
+        contentSha256: "",
+        files: [],
+      },
+      usage: {},
+      limits: {},
+    });
+    assert.ok(!JSON.stringify(forgedSummary.card).includes("apply --run evo-forged"));
+    assert.match(JSON.stringify(forgedSummary.card), /failed verification/i);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Armed `/new --cwd` is honored by `/all-in-1-swarm-evolve` and WAITING_VERIFIER re-emits on planEpoch increment", async () => {
+  const root = makeTempDir("evo-armed-epoch-");
+  const repoA = join(root, "repo-a");
+  const repoB = join(root, "repo-b");
+  const stateDir = join(root, "bridge-state");
+  const evolveStateDir = join(root, "evolve-state");
+  const agyHome = join(root, "agy-home");
+  mkdirSync(repoA, { recursive: true });
+  mkdirSync(repoB, { recursive: true });
+  mkdirSync(agyHome, { recursive: true });
+
+  const config = loadConfig({
+    env: {
+      FEISHU_ALLOWED_OPEN_IDS: "ou_owner1",
+      FEISHU_DEFAULT_CWD: repoA,
+      FEISHU_ALLOWED_WORKSPACES: root,
+      FEISHU_STATE_DIR: stateDir,
+      EVOLVE_STATE_DIR: evolveStateDir,
+      AGY_HOME: agyHome,
+    },
+    homeDir: root,
+    cwd: repoA,
+  });
+
+  const lark = makeFakeLark();
+  let launchedCwd = "";
+  const bridge = new FeishuBridge(config, {
+    larkClient: lark,
+    includeCliTitles: false,
+    runAgyTurnImpl: async ({ cwd, onInit }) => {
+      launchedCwd = cwd;
+      onInit?.({ conversationId: "22222222-3333-4444-5555-666666666666" });
+      return { conversationId: "22222222-3333-4444-5555-666666666666", status: "SUCCESS", response: "ok", durationSeconds: 1 };
+    },
+  });
+
+  try {
+    // Arm scope with `/new --cwd repoB`
+    await bridge.handleIncomingEvent({
+      message_id: "m_arm_1",
+      chat_id: "oc_dm0001",
+      chat_type: "p2p",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: `/new --cwd ${repoB}`,
+    });
+    // Follow up with `/all-in-1-swarm-evolve` -> must launch in repoB!
+    await bridge.handleIncomingEvent({
+      message_id: "m_arm_2",
+      chat_id: "oc_dm0001",
+      chat_type: "p2p",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/all-in-1-swarm-evolve Optimize parser",
+    });
+    const r = bridge.activeRuns.get("default:oc_dm0001:ou_owner1");
+    if (r?.completionPromise) await r.completionPromise;
+    assert.equal(launchedCwd, repoB);
+
+    // WAITING_VERIFIER alert must re-emit when planEpoch increments on the same ticket/seat!
+    const runId = "evo-epoch-alert";
+    const tId = engineHash("ticket", ["t-epoch"]);
+    const alerts = [];
+    const writeEpochState = (rev, planEpoch) => {
+      const { runDir } = writeMockEvolveRun({
+        evolveStateDir,
+        repo: repoA,
+        runId,
+        phase: "WAITING_VERIFIER",
+        rev,
+        tickets: {
+          [tId]: { id: tId, ordinal: 0, round: 0, status: "VERIFYING", planEpoch, panel: ["rev-1"], hypothesis: "h" },
+        },
+      });
+      const st = JSON.parse(readFileSync(join(runDir, "state.json"), "utf8"));
+      st.activeTicket = tId;
+      writeFileSync(join(runDir, "state.json"), canonicalJson(st), "utf8");
+    };
+    writeEpochState(1, 1);
+    const watcher = new EvolveWatcher({
+      evolveStateDir,
+      repo: repoA,
+      runId,
+      pollIntervalMs: 50,
+      onMilestone: async (m) => {
+        if (m.kind === "alert") alerts.push(m.key);
+      },
+    });
+    await watcher.flush({ ignoreBackoff: true });
+    assert.equal(alerts.length, 1);
+    writeEpochState(2, 2);
+    await watcher.flush({ ignoreBackoff: true });
+    assert.equal(alerts.length, 2);
+    assert.notEqual(alerts[0], alerts[1]);
+    await watcher.stop();
+
+    // Blind `apply` before RELEASE_READY card was shown must preview first without spawning agy,
+    // and second `apply` must execute with EVOLVE_FEISHU_BLOCK_APPLY=0 + EVOLVE_FEISHU_APPROVED_BUNDLE!
+    const blindRunId = "evo-blind-apply";
+    const bt1 = engineHash("ticket", ["bt1"]);
+    const bc1 = engineHash("artifact", ["bc1"]);
+    const bc1Snap = engineHash("snapshot", ["bc1"]);
+    const bBaseArt = engineHash("artifact", ["baseline", blindRunId]);
+    const bBaseSnap = engineHash("snapshot", ["baseline", blindRunId]);
+    const { bundleHash: blindBundle } = writeMockEvolveRun({
+      evolveStateDir,
+      repo: repoB,
+      runId: blindRunId,
+      phase: "RELEASE_READY",
+      rev: 2,
+      history: {
+        [bBaseArt]: { artifact: bBaseArt, snapshot: bBaseSnap, ticket: null, round: 0, vector: { combined: 500_000, throughput: 500_000 }, scalar: 500_000, units: [], changedBytes: 0, status: "ADMITTED" },
+        [bc1]: { artifact: bc1, snapshot: bc1Snap, ticket: bt1, round: 0, vector: { combined: 800_000, throughput: 800_000 }, scalar: 800_000, units: ["a.mjs"], changedBytes: 42, status: "ADMITTED" },
+      },
+      tickets: { [bt1]: { id: bt1, ordinal: 0, round: 0, status: "ADMITTED", hypothesis: "faster", artifact: bc1 } },
+      rounds: [{ number: 0, tickets: [bt1], best: 800_000, hv: 750_000, material: true, split: false }],
+      finalistArtifact: bc1,
+    });
+    let applyInvocations = 0;
+    let lastApplyEnv = null;
+    bridge.runAgyTurnImpl = async ({ env, onInit }) => {
+      applyInvocations += 1;
+      lastApplyEnv = env;
+      onInit?.({ conversationId: "33333333-4444-5555-6666-777777777777" });
+      return { conversationId: "33333333-4444-5555-6666-777777777777", status: "SUCCESS", response: "applied", durationSeconds: 1 };
+    };
+    const beforePreview = lark.sent.length;
+    await bridge.handleIncomingEvent({
+      message_id: "m_blind_1",
+      chat_id: "oc_dm0001",
+      chat_type: "p2p",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: `/all-in-1-swarm-evolve apply --run ${blindRunId}`,
+    });
+    assert.equal(applyInvocations, 0, "First blind apply must preview Best Pick card without spawning agy");
+    assert.equal(lark.sent.length, beforePreview + 1);
+    assert.ok(JSON.stringify(lark.sent[lark.sent.length - 1].card).includes(blindBundle));
+
+    await bridge.handleIncomingEvent({
+      message_id: "m_blind_2",
+      chat_id: "oc_dm0001",
+      chat_type: "p2p",
+      sender_id: "ou_owner1",
+      sender_type: "user",
+      message_type: "text",
+      content: `/all-in-1-swarm-evolve apply --run ${blindRunId}`,
+    });
+    const rApply = bridge.activeRuns.get("default:oc_dm0001:ou_owner1");
+    if (rApply?.completionPromise) await rApply.completionPromise;
+    assert.equal(applyInvocations, 1, "Second apply after preview must execute");
+    assert.equal(lastApplyEnv.EVOLVE_FEISHU_BLOCK_APPLY, "0");
+    assert.equal(lastApplyEnv.EVOLVE_FEISHU_APPROVED_BUNDLE, blindBundle);
+
+    // StateStore monotonicity + strict <= 500 cap on evolveRuns
+    bridge.state.updateEvolveWatermark("default:oc_dm0001:ou_owner1", blindRunId, { lastRev: 9 });
+    bridge.state.updateEvolveWatermark("default:oc_dm0001:ou_owner1", blindRunId, { lastRev: 7 });
+    assert.equal(
+      bridge.state.getEvolveWatermark("default:oc_dm0001:ou_owner1", blindRunId).lastRev,
+      9,
+      "lastRev must never regress"
+    );
+    const capStore = new StateStore(join(root, "cap-state"));
+    for (let i = 0; i < 505; i += 1) {
+      capStore.registerEvolveRun(`evo-cap-${i}`, {
+        ownerScopeKey: "default:oc_dm0001:ou_owner1",
+        pendingInit: false,
+        status: "stopped",
+      });
+    }
+    assert.ok(Object.keys(capStore.data.evolveRuns).length <= 500, "settled evolveRuns must prune to <= 500");
+    assert.equal(capStore.hasEvolveRunsOverflowed(), true);
+
+    const activeCapStore = new StateStore(join(root, "active-cap-state"));
+    for (let i = 0; i < 500; i += 1) {
+      activeCapStore.registerEvolveRun(`evo-act-${i}`, {
+        ownerScopeKey: `default:oc_dm${i}:ou_owner1`,
+        pendingInit: true,
+        status: "active",
+      });
+    }
+    assert.equal(activeCapStore.canAcceptNewEvolveRun("evo-act-500"), false);
+  } finally {
+    await bridge.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
