@@ -19,8 +19,12 @@ const PERMISSION_STEP_TYPES = new Set([
   "ask_question",
 ]);
 const SUCCESS_STATUSES = new Set(["SUCCESS", "DONE", "OK", "COMPLETED"]);
+const TIMEOUT_STATUSES = new Set(["TIMEOUT", "TIMED_OUT", "DEADLINE_EXCEEDED", "PRINT_TIMEOUT"]);
 const STOPPED_STATUSES = new Set(["STOPPED", "CANCELED", "CANCELLED", "INTERRUPTED"]);
 const BLOCKED_STATUSES = new Set(["WAITING", "WAITING_INPUT", "BLOCKED", "PERMISSION_DENIED"]);
+const TIMEOUT_ERROR_RE = /(?:print[_ ]timeout|deadline[_ ]exceeded|\btimed out\b)/i;
+const TIMEOUT_STDERR_RE =
+  /\[agy\]\s*print timeout\b|print timeout after\b|"reason"\s*:\s*"print_timeout"|"status"\s*:\s*"DEADLINE_EXCEEDED"/i;
 const PERMISSION_DENIAL_RE =
   /(?:permission denied|requires approval|approval required|cannot prompt|non-interactive.*permission|denied by permission)/i;
 
@@ -343,7 +347,7 @@ export function buildAgyArgs({
   dangerouslySkipPermissions = false,
   model = "",
   effort = "",
-  printTimeout = "900s",
+  printTimeout = "0s",
 }) {
   const args = [
     "--output-format=stream-json",
@@ -410,13 +414,21 @@ async function ensureProcessGroupDead(pid, graceMs) {
 
 /**
  * Normalize raw `agy` result status + exit code + permission denial heuristics
- * into one of: "SUCCESS" | "STOPPED" | "BLOCKED" | "ERROR".
+ * into one of: "SUCCESS" | "TIMEOUT" | "STOPPED" | "BLOCKED" | "ERROR".
  */
 export function normalizeAgyOutcome({ aborted, exitCode, finalResult, stderrText, permissionDenied }) {
   if (aborted) return "STOPPED";
   const raw = String(finalResult?.status || "").trim().toUpperCase();
   const finishReason = String(finalResult?.finished_reason || "").trim().toUpperCase();
 
+  if (
+    TIMEOUT_STATUSES.has(raw) ||
+    TIMEOUT_STATUSES.has(finishReason) ||
+    TIMEOUT_ERROR_RE.test(String(finalResult?.error || "")) ||
+    TIMEOUT_STDERR_RE.test(stderrText || "")
+  ) {
+    return "TIMEOUT";
+  }
   if (permissionDenied || BLOCKED_STATUSES.has(raw) || BLOCKED_STATUSES.has(finishReason)) {
     return "BLOCKED";
   }
@@ -446,7 +458,7 @@ export function runAgyTurn({
   dangerouslySkipPermissions = false,
   model = "",
   effort = "",
-  printTimeout = "900s",
+  printTimeout = "0s",
   maxPromptBytes = 64 * 1024,
   killGraceMs = 5000,
   signal,
@@ -673,19 +685,23 @@ export function runAgyTurn({
       });
       const errorMsg =
         finalResult?.error ||
-        (resultStatus === "BLOCKED"
+        (resultStatus === "TIMEOUT"
           ? stderrText.trim() ||
-            "Antigravity paused or denied a permission request in headless mode."
-          : resultStatus === "ERROR"
+            "Antigravity hit --print-timeout before the turn completed."
+          : resultStatus === "BLOCKED"
             ? stderrText.trim() ||
-              `agy exited with status=${finalResult?.status || "unknown"} code=${code ?? "null"} (signal ${sig ?? "none"})`
-            : "");
+              "Antigravity paused or denied a permission request in headless mode."
+            : resultStatus === "ERROR"
+              ? stderrText.trim() ||
+                `agy exited with status=${finalResult?.status || "unknown"} code=${code ?? "null"} (signal ${sig ?? "none"})`
+              : "");
 
       resolvePromise({
         conversationId: detectedConversationId,
         status: resultStatus,
         rawStatus: finalResult?.status || "",
         aborted,
+        timedOut: resultStatus === "TIMEOUT",
         permissionDenied,
         exitCode: code,
         exitSignal: sig,

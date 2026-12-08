@@ -918,3 +918,76 @@ test("FeishuBridge supports all-digit UUID prefix and prevents DM B claiming DM 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("FeishuBridge surfaces TIMEOUT clearly on final card and /status instead of marking session idle", async () => {
+  const root = mkdtempSync(join(tmpdir(), "feishu-e2e-timeout-"));
+  const agyHome = join(root, "agy");
+  const cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  mkdirSync(join(agyHome, "conversations"), { recursive: true });
+  const lark = createFakeLark();
+
+  const cfg = loadConfig({
+    env: {
+      FEISHU_ALLOWED_OPEN_IDS: "ou_dev1",
+      FEISHU_STATE_DIR: join(root, "state"),
+      FEISHU_AGY_PRINT_TIMEOUT: "900s",
+      AGY_HOME: agyHome,
+    },
+    cwd: root,
+    homeDir: root,
+  });
+
+  const bridge = new FeishuBridge(cfg, {
+    larkClient: lark,
+    includeCliTitles: false,
+    logger: () => {},
+    runAgyTurnImpl: async (opts) => {
+      opts.onInit?.({ conversationId: cid, cwd: opts.cwd });
+      return {
+        conversationId: cid,
+        status: "TIMEOUT",
+        timedOut: true,
+        response: "Partial kickoff response",
+        error: "print timeout after 900s with the turn still in progress; the response is partial",
+        durationSeconds: 900,
+      };
+    },
+  });
+
+  try {
+    await bridge.handleIncomingEvent({
+      message_id: "om_to_1",
+      chat_id: "oc_dm1",
+      chat_type: "p2p",
+      sender_id: "ou_dev1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/new Long swarm task",
+    });
+    const waitEnd = Date.now() + 2000;
+    while (bridge.activeRuns.size > 0 && Date.now() < waitEnd) await sleep(20);
+
+    assert.equal(bridge.state.getSession(cid)?.status, "timeout");
+    const finalCard = lark.calls.sendCard[lark.calls.sendCard.length - 1].card;
+    assert.equal(finalCard.header.template, "orange");
+    const finalJson = JSON.stringify(finalCard);
+    assert.ok(finalJson.includes("TIMED OUT"));
+    assert.ok(finalJson.includes("FEISHU_AGY_PRINT_TIMEOUT=0s"));
+
+    await bridge.handleIncomingEvent({
+      message_id: "om_to_2",
+      chat_id: "oc_dm1",
+      chat_type: "p2p",
+      sender_id: "ou_dev1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/status",
+    });
+    const statusCard = lark.calls.sendCard[lark.calls.sendCard.length - 1].card;
+    assert.equal(statusCard.header.template, "orange");
+    assert.ok(JSON.stringify(statusCard).includes("TIMED OUT"));
+  } finally {
+    await bridge.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

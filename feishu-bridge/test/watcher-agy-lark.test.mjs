@@ -183,6 +183,9 @@ if (process.env.FAKE_AGY_ORPHAN === "1") {
   chmodSync(fakeAgy, 0o755);
 
   try {
+    const builtDefault = buildAgyArgs({ prompt: "hello" });
+    assert.ok(builtDefault.includes("--print-timeout=0s"));
+
     const built = buildAgyArgs({ prompt: "-leading dash\nline2", printTimeout: "300s" });
     assert.ok(built.includes("--print=-leading dash\nline2"));
     assert.ok(built.includes("--print-timeout=300s"));
@@ -191,6 +194,35 @@ if (process.env.FAKE_AGY_ORPHAN === "1") {
     assert.equal(normalizeAgyOutcome({ aborted: false, exitCode: 0, finalResult: { status: "WAITING" } }), "BLOCKED");
     assert.equal(normalizeAgyOutcome({ aborted: false, exitCode: 0, finalResult: { status: "INTERRUPTED" } }), "STOPPED");
     assert.equal(normalizeAgyOutcome({ aborted: false, exitCode: 0, finalResult: { status: "INVALID" } }), "ERROR");
+    assert.equal(
+      normalizeAgyOutcome({
+        aborted: false,
+        exitCode: 3,
+        finalResult: {
+          status: "ERROR",
+          finished_reason: "print_timeout",
+          error: "print timeout after 900s with the turn still in progress; the response is partial",
+        },
+      }),
+      "TIMEOUT"
+    );
+    assert.equal(
+      normalizeAgyOutcome({
+        aborted: false,
+        exitCode: 0,
+        finalResult: { status: "DEADLINE_EXCEEDED" },
+      }),
+      "TIMEOUT"
+    );
+    assert.equal(
+      normalizeAgyOutcome({
+        aborted: false,
+        exitCode: 3,
+        finalResult: null,
+        stderrText: "[agy] print timeout after 900s with turn in progress; returning partial output",
+      }),
+      "TIMEOUT"
+    );
     assert.equal(
       normalizeAgyOutcome({ aborted: false, exitCode: 0, finalResult: null, stderrText: "Permission denied in headless mode" }),
       "BLOCKED"

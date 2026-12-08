@@ -103,6 +103,12 @@ jobs:
               for (const tool of expectedTools) {
                 assert.ok(names.includes(tool), name + " did not list " + tool);
               }
+              for (const toolDef of tools) {
+                const ts = toolDef.inputSchema?.properties?.timeout_seconds;
+                if (ts) {
+                  assert.equal(ts.default, 900, name + "." + toolDef.name + " timeout_seconds default");
+                }
+              }
             } finally {
               server.stdin.end();
             }

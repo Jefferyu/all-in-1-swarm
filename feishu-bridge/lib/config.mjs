@@ -315,10 +315,10 @@ export function loadConfig({
     );
   }
 
-  const agyPrintTimeout = (merged.FEISHU_AGY_PRINT_TIMEOUT || "900s").trim();
+  const agyPrintTimeout = (merged.FEISHU_AGY_PRINT_TIMEOUT || "0s").trim();
   if (!DURATION_RE.test(agyPrintTimeout)) {
     errors.push(
-      `Invalid FEISHU_AGY_PRINT_TIMEOUT: "${agyPrintTimeout}" (expected duration like 900s or 15m).`
+      `Invalid FEISHU_AGY_PRINT_TIMEOUT: "${agyPrintTimeout}" (expected duration like 0s, 3600s, or 30m).`
     );
   }
 

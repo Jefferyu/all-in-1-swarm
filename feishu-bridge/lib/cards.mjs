@@ -19,6 +19,7 @@ const STATUS_STYLE = {
   failed: { template: "red", emoji: "❌", label: "ERROR" },
   blocked: { template: "orange", emoji: "⚠️", label: "ACTION NEEDED" },
   waiting_input: { template: "orange", emoji: "⚠️", label: "ACTION NEEDED" },
+  timeout: { template: "orange", emoji: "⏱️", label: "TIMED OUT" },
   stopped: { template: "grey", emoji: "🛑", label: "STOPPED" },
 };
 
@@ -549,7 +550,9 @@ export function buildFinalCardWithMeta({
         content:
           status === "stopped"
             ? "Turn stopped by user. Conversation remains resumable."
-            : "Turn finished with no text response.",
+            : status === "timeout"
+              ? "Turn hit `FEISHU_AGY_PRINT_TIMEOUT` before completing. Reply directly to continue, or set `FEISHU_AGY_PRINT_TIMEOUT=0s` for unlimited turns."
+              : "Turn finished with no text response.",
       });
     }
 
@@ -566,13 +569,15 @@ export function buildFinalCardWithMeta({
       content:
         status === "waiting_input"
           ? `Reply in plain text to continue \`${shortId}\` · \`/status\` details · \`/stop\` abort`
-          : `Reply directly to continue \`${shortId}\` · \`/new\` fresh swarm · \`/resume\` switch session`,
+          : status === "timeout"
+            ? `Reply directly to resume \`${shortId}\` · Set \`FEISHU_AGY_PRINT_TIMEOUT=0s\` for unlimited turns`
+            : `Reply directly to continue \`${shortId}\` · \`/new\` fresh swarm · \`/resume\` switch session`,
     });
 
     const card = enforceCardBudget(
       makeCard({
         header: makeHeader({
-          title: `${style.emoji} ${title || "Swarm Turn Complete"}`,
+          title: `${style.emoji} ${title || (status === "timeout" ? "Swarm Turn Timed Out" : "Swarm Turn Complete")}`,
           subtitle: stats.join("  ·  "),
           template: style.template,
           tags,

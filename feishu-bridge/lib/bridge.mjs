@@ -2662,6 +2662,8 @@ export class FeishuBridge {
       let finalStatus;
       if (run.stoppedByUser || result?.aborted || result?.status === "STOPPED") {
         finalStatus = "stopped";
+      } else if (result?.status === "TIMEOUT" || result?.timedOut) {
+        finalStatus = "timeout";
       } else if (result?.status === "BLOCKED" || result?.permissionDenied) {
         finalStatus = "blocked";
       } else if (runErr || result?.status !== "SUCCESS") {
@@ -2681,7 +2683,11 @@ export class FeishuBridge {
       const durationSec =
         result?.durationSeconds || Math.max(1, Math.floor((this.now() - run.startedAt) / 1000));
       const finalResponse = result?.response || "";
-      const finalError = runErr ? runErr.message : result?.error || "";
+      const rawFinalError = runErr ? runErr.message : result?.error || "";
+      const finalError =
+        finalStatus === "timeout"
+          ? `${rawFinalError || `Antigravity hit FEISHU_AGY_PRINT_TIMEOUT (${this.config.agyPrintTimeout}) before the turn completed.`}\nSet FEISHU_AGY_PRINT_TIMEOUT=0s in ~/.config/feishu-bridge.env for unlimited turns, or reply directly to resume.`
+          : rawFinalError;
 
       // Single atomic state write for BOTH scope pointer AND session ownership/metadata,
       // refusing to attach, relaunch, or start a post-turn watcher if another scope owns `finalCid`.
@@ -2697,7 +2703,14 @@ export class FeishuBridge {
             ownerScopeKey: isFreshSession ? scopeKey : existingSession?.ownerScopeKey || scopeKey,
             ownerOpenId: isFreshSession ? event.sender_id : existingSession?.ownerOpenId || event.sender_id,
             ownerChatType: isFreshSession ? chatType : existingSession?.ownerChatType || chatType,
-            status: finalStatus === "error" ? "error" : finalStatus === "blocked" ? "blocked" : "idle",
+            status:
+              finalStatus === "error"
+                ? "error"
+                : finalStatus === "timeout"
+                  ? "timeout"
+                  : finalStatus === "blocked"
+                    ? "blocked"
+                    : "idle",
             lastSummary: finalResponse.slice(0, 400),
             ...(run.evolveContext
               ? {
@@ -2734,13 +2747,15 @@ export class FeishuBridge {
           finalStatus,
           finalStatus === "stopped"
             ? "Stopped by user. Session remains resumable."
-            : finalStatus === "blocked"
-              ? "Action needed — adjust headless approval policy or send /stop."
-              : finalStatus === "error"
-                ? "Turn ended with an error. See final card below."
-                : finalCardStatus === "waiting_input"
-                  ? "Waiting for your reply or confirmation."
-                  : "Turn finished."
+            : finalStatus === "timeout"
+              ? `Timed out at FEISHU_AGY_PRINT_TIMEOUT (${this.config.agyPrintTimeout}). Reply to resume or set 0s for unlimited turns.`
+              : finalStatus === "blocked"
+                ? "Action needed — adjust headless approval policy or send /stop."
+                : finalStatus === "error"
+                  ? "Turn ended with an error. See final card below."
+                  : finalCardStatus === "waiting_input"
+                    ? "Waiting for your reply or confirmation."
+                    : "Turn finished."
         )
       );
 

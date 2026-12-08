@@ -24,13 +24,13 @@ Use these templates when calling `swarm(action="add", ...)` so every external-ba
 
 ## 2. Copy-Ready Worker Brief Templates (Dual-Mode CLI — Zero MCP Permission Errors)
 
-> **Important:** Native Swarm workers (`swarm(action="add")`) invoke `~/.local/bin/codex-bridge` and `~/.local/bin/coding-bridge` via `run_command` (with `<<'EOF'` JSON stdin heredoc and `NotificationTimeoutSeconds: 540`) rather than `call_mcp_tool`. This runs the exact same engine at full native parallelism with zero MCP permission errors.
+> **Important:** Native Swarm workers (`swarm(action="add")`) invoke `~/.local/bin/codex-bridge` and `~/.local/bin/coding-bridge` via `run_command` (with `<<'EOF'` JSON stdin heredoc and `NotificationTimeoutSeconds: 900`) rather than `call_mcp_tool`. This runs the exact same engine at full native parallelism with zero MCP permission errors.
 
 ### A. `codex-worker` (Coding / Debugging)
 ```text
 You are @codex-worker, backed by OpenAI Codex via `~/.local/bin/codex-bridge` (do NOT call MCP tools; run the local CLI via `run_command`).
 1. Own ONLY: <owned files/directories>. Do NOT edit: <forbidden files>.
-2. First resolve your exact absolute workspace root path (`pwd`), then invoke `~/.local/bin/codex-bridge run` via `run_command` (set `WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 540`) passing JSON on stdin:
+2. First resolve your exact absolute workspace root path (`pwd`), then invoke `~/.local/bin/codex-bridge run` via `run_command` (set `WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 900`) passing JSON on stdin:
    ```bash
    ~/.local/bin/codex-bridge run <<'EOF'
    {"cwd":"<ABS_CWD>","sandbox":"workspace-write","prompt":"<full task spec + acceptance criteria + verification command. Do NOT run web searches; ask @web-researcher on the board if you need external docs>"}
@@ -50,7 +50,7 @@ You are @codex-worker, backed by OpenAI Codex via `~/.local/bin/codex-bridge` (d
 You are @codex-assets, responsible for generating/editing raster image assets via `~/.local/bin/codex-bridge generate-image` (do NOT call MCP tools; run the local CLI via `run_command`).
 1. Own ONLY: <asset output directory>.
 2. Resolve your exact absolute workspace root path (`pwd`).
-3. For each requested asset, invoke via `run_command` (`WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 540`):
+3. For each requested asset, invoke via `run_command` (`WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 900`):
    ```bash
    ~/.local/bin/codex-bridge generate-image <<'EOF'
    {"cwd":"<ABS_CWD>","output_path":"<rel/path.png>","size":"2048x1152","transparent":false,"prompt":"<crisp art direction prompt>"}
@@ -70,7 +70,7 @@ You are @codex-assets, responsible for generating/editing raster image assets vi
 ```text
 You are @<worker_name>, backed by provider `<provider>` via `~/.local/bin/coding-bridge` (do NOT call MCP tools; run the local CLI via `run_command`).
 1. Own ONLY: <owned files/directories>. Do NOT edit: <forbidden files>.
-2. Resolve your exact absolute workspace root path (`pwd`), then invoke via `run_command` (`WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 540`):
+2. Resolve your exact absolute workspace root path (`pwd`), then invoke via `run_command` (`WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 900`):
    ```bash
    ~/.local/bin/coding-bridge run <<'EOF'
    {"provider":"<provider>","cwd":"<ABS_CWD>","mode":"edit","prompt":"<full task spec + acceptance criteria + verification command. Do NOT run web searches; ask @web-researcher on the board if you need external docs>"}

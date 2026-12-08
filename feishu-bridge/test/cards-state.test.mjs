@@ -97,6 +97,18 @@ test("buildFinalCardWithMeta detects truncation at small maxCardBytes and buildS
   // Missing conversationId in picker item must not throw
   const safePicker = buildSessionPickerCard({ items: [{ title: "No ID" }] });
   assert.ok(JSON.stringify(safePicker).includes("unknown"));
+
+  // Timeout final card renders orange TIMED OUT template with resume & timeout guidance
+  const timeoutMeta = buildFinalCardWithMeta({
+    status: "timeout",
+    conversationId: "11111111-2222-3333-4444-555555555555",
+    error: "print timeout after 900s",
+    durationSec: 900,
+    maxCardBytes: 4096,
+  });
+  assert.equal(timeoutMeta.card.header.template, "orange");
+  assert.ok(JSON.stringify(timeoutMeta.card).includes("TIMED OUT"));
+  assert.ok(JSON.stringify(timeoutMeta.card).includes("FEISHU_AGY_PRINT_TIMEOUT=0s"));
 });
 
 test("Card 2.0 builders enforce double-encoded <= 24KB budget and <= 3 tags", () => {

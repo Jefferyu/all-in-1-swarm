@@ -510,7 +510,7 @@ all-in-1-swarm/
 **插件布局要点。** `mcp_config.json` 注册一个 stdio MCP 服务器，命名空间为
 `<plugin-name>_<server-key>`。可用变量：`${PLUGIN_ROOT}`（插件绝对路径）与 `${PLUGIN_DATA}`
 （`~/.gemini/antigravity/plugin_data/<plugin-name>`，适合存放 `probe-cache.json`）。建议把
-`timeoutSeconds` 设为 `600`，避免长任务过早超时。
+`timeoutSeconds` 设为 `960`（MCP 模式默认 `900s`，`--cli` 模式默认 `0` 不限时），避免长任务过早超时。
 
 **零依赖 stdio MCP 范式。** 在 `stdin`/`stdout` 上使用按行分隔的 JSON-RPC 2.0；所有诊断信息写到
 `stderr`。实现 `initialize`（回显客户端 `protocolVersion`）、`ping`、`tools/list`、`tools/call`；

@@ -475,7 +475,7 @@ all-in-1-swarm/
         └── skills/coding-swarm/SKILL.md
 ```
 
-**Plugin layout notes.** `mcp_config.json` registers a stdio MCP server namespaced as `<plugin-name>_<server-key>`. Supported variables: `${PLUGIN_ROOT}` (absolute plugin dir) and `${PLUGIN_DATA}` (`~/.gemini/antigravity/plugin_data/<plugin-name>`, ideal for `probe-cache.json`). Set `timeoutSeconds: 600` so long coding runs never time out.
+**Plugin layout notes.** `mcp_config.json` registers a stdio MCP server namespaced as `<plugin-name>_<server-key>`. Supported variables: `${PLUGIN_ROOT}` (absolute plugin dir) and `${PLUGIN_DATA}` (`~/.gemini/antigravity/plugin_data/<plugin-name>`, ideal for `probe-cache.json`). Set `timeoutSeconds: 960` so long coding runs (900s default in MCP mode; unlimited `0` in `--cli` mode) never time out early.
 
 **Zero-dependency stdio MCP pattern.** Newline-delimited JSON-RPC 2.0 on `stdin`/`stdout`; all diagnostics to `stderr`. Implement `initialize` (echo the client's `protocolVersion`), `ping`, `tools/list`, `tools/call`; never reply to notifications (messages without `id`). Track in-flight async calls and exit on `rl.on("close")` only when idle. Guard every spawned CLI with `SIGTERM` → 5 s grace → `SIGKILL`.
 

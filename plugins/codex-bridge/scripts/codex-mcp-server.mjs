@@ -15,8 +15,10 @@ const SERVER_INFO = {
   version: "1.1.0",
 };
 
-const DEFAULT_TIMEOUT_SEC = 540;
-const MAX_TIMEOUT_SEC = 590;
+const IS_CLI_MODE = process.argv[2] === "--cli";
+const DEFAULT_MCP_TIMEOUT_SEC = 900;
+const MAX_MCP_TIMEOUT_SEC = 3600;
+const DEFAULT_CLI_TIMEOUT_SEC = 0; // 0 = no timeout in --cli mode
 const MAX_MESSAGE_CHARS = 32000;
 
 function buildEnv() {
@@ -74,11 +76,19 @@ function validateCwd(cwd) {
   return cwd;
 }
 
-function clampTimeoutSec(val) {
-  if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) {
-    return DEFAULT_TIMEOUT_SEC;
+function clampTimeoutSec(val, { cliMode = IS_CLI_MODE } = {}) {
+  const defaultSec = cliMode ? DEFAULT_CLI_TIMEOUT_SEC : DEFAULT_MCP_TIMEOUT_SEC;
+  if (val === undefined || val === null) {
+    return defaultSec;
   }
-  return Math.min(Math.max(10, Math.floor(val)), MAX_TIMEOUT_SEC);
+  if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
+    return defaultSec;
+  }
+  if (val === 0) {
+    return cliMode ? 0 : DEFAULT_MCP_TIMEOUT_SEC;
+  }
+  const clampedMin = Math.max(10, Math.floor(val));
+  return cliMode ? clampedMin : Math.min(clampedMin, MAX_MCP_TIMEOUT_SEC);
 }
 
 function truncateText(str, maxChars = MAX_MESSAGE_CHARS) {
@@ -99,17 +109,20 @@ function runProcess(bin, args, { cwd, stdinText, timeoutSec }) {
     let stderr = "";
     let timedOut = false;
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => {
-        if (!child.killed) {
-          try {
-            child.kill("SIGKILL");
-          } catch {}
-        }
-      }, 5000).unref();
-    }, timeoutSec * 1000);
+    const timer =
+      typeof timeoutSec === "number" && timeoutSec > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            child.kill("SIGTERM");
+            setTimeout(() => {
+              if (!child.killed) {
+                try {
+                  child.kill("SIGKILL");
+                } catch {}
+              }
+            }, 5000).unref();
+          }, timeoutSec * 1000)
+        : null;
 
     child.stdout.on("data", (chunk) => {
       stdout += chunk.toString("utf8");
@@ -120,7 +133,7 @@ function runProcess(bin, args, { cwd, stdinText, timeoutSec }) {
     });
 
     child.on("error", (err) => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       resolve({
         exitCode: -1,
         stdout,
@@ -130,7 +143,7 @@ function runProcess(bin, args, { cwd, stdinText, timeoutSec }) {
     });
 
     child.on("close", (code, signal) => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       resolve({
         exitCode: code ?? (signal ? -1 : 0),
         signal: signal || null,
@@ -736,8 +749,9 @@ const TOOLS = [
         },
         timeout_seconds: {
           type: "number",
-          default: DEFAULT_TIMEOUT_SEC,
-          description: "Execution timeout in seconds (10 to 590, default 540).",
+          default: DEFAULT_MCP_TIMEOUT_SEC,
+          description:
+            "Execution timeout in seconds (MCP mode: 10 to 3600, default 900; --cli mode: 0 = unlimited default, or >= 10).",
         },
       },
       required: ["prompt", "cwd"],
@@ -780,8 +794,9 @@ const TOOLS = [
         },
         timeout_seconds: {
           type: "number",
-          default: DEFAULT_TIMEOUT_SEC,
-          description: "Execution timeout in seconds (10 to 590, default 540).",
+          default: DEFAULT_MCP_TIMEOUT_SEC,
+          description:
+            "Execution timeout in seconds (MCP mode: 10 to 3600, default 900; --cli mode: 0 = unlimited default, or >= 10).",
         },
       },
       required: ["thread_id", "prompt", "cwd"],
@@ -847,8 +862,9 @@ const TOOLS = [
         },
         timeout_seconds: {
           type: "number",
-          default: DEFAULT_TIMEOUT_SEC,
-          description: "Execution timeout in seconds (10 to 590, default 540).",
+          default: DEFAULT_MCP_TIMEOUT_SEC,
+          description:
+            "Execution timeout in seconds (MCP mode: 10 to 3600, default 900; --cli mode: 0 = unlimited default, or >= 10).",
         },
       },
       required: ["prompt", "cwd", "output_path"],
@@ -896,8 +912,9 @@ const TOOLS = [
         },
         timeout_seconds: {
           type: "number",
-          default: DEFAULT_TIMEOUT_SEC,
-          description: "Execution timeout in seconds (10 to 590, default 540).",
+          default: DEFAULT_MCP_TIMEOUT_SEC,
+          description:
+            "Execution timeout in seconds (MCP mode: 10 to 3600, default 900; --cli mode: 0 = unlimited default, or >= 10).",
         },
       },
       required: ["cwd"],

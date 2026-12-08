@@ -6,7 +6,7 @@ The coordinator signs each submitted worker response using `responseHash` and `s
 
 ## Bridge dispatch
 
-Child Swarm workers must never call `call_mcp_tool`. For an external-backed proposer or combiner, invoke the assigned provider and model through the local bridge CLI using `run_command` with `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 540`. Pass JSON on stdin with a quoted heredoc. JSON-encode the filled prompt so quotes and newlines survive intact.
+Child Swarm workers must never call `call_mcp_tool`. For an external-backed proposer or combiner, invoke the assigned provider and model through the local bridge CLI using `run_command` with `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 900`. Pass JSON on stdin with a quoted heredoc. JSON-encode the filled prompt so quotes and newlines survive intact.
 
 ```sh
 ~/.local/bin/codex-bridge run <<'EOF'

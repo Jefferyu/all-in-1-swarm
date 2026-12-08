@@ -81,7 +81,7 @@ test("loadConfig enforces fail-closed allowlists, group bot open_id, env perms, 
     assert.equal(valid.agyHome, join(dir, ".gemini", "antigravity-cli"));
     assert.equal(valid.agyDangerouslySkipPermissions, false);
     assert.equal(valid.agyMode, "");
-    assert.equal(valid.agyPrintTimeout, "900s");
+    assert.equal(valid.agyPrintTimeout, "0s");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
