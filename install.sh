@@ -100,6 +100,32 @@ else
   done
 fi
 
+CURSOR_EXPLICIT="${CURSOR_BIN:-${CURSOR_AGENT_BIN:-}}"
+if [[ -n "${CURSOR_EXPLICIT}" ]]; then
+  if [[ "${CURSOR_EXPLICIT}" != */* ]]; then
+    CURSOR_BIN="$(find_binary "${CURSOR_EXPLICIT}")"
+  elif [[ "${CURSOR_EXPLICIT}" != /* ]]; then
+    CURSOR_BIN="${PWD}/${CURSOR_EXPLICIT}"
+  else
+    CURSOR_BIN="${CURSOR_EXPLICIT}"
+  fi
+else
+  CURSOR_BIN=""
+  for candidate in \
+    "${HOME}/.local/bin/cursor-agent" \
+    "${HOME}/.cursor/bin/cursor-agent" \
+    "$(find_binary cursor-agent)" \
+    /opt/homebrew/bin/cursor-agent \
+    /usr/local/bin/cursor-agent \
+    "${HOME}/.local/bin/agent" \
+    "${HOME}/.cursor/bin/agent"; do
+    if [[ -n "${candidate}" && -x "${candidate}" && ! -d "${candidate}" ]]; then
+      CURSOR_BIN="${candidate}"
+      break
+    fi
+  done
+fi
+
 if [[ -z "${NODE_BIN}" ]]; then
   echo "Error: Node.js (>= 20) not found in PATH. Please install Node.js first." >&2
   exit 1
@@ -110,6 +136,7 @@ echo "    node:     ${NODE_BIN}"
 echo "    codex:    ${CODEX_BIN:-not found (install with: npm i -g @openai/codex)}"
 echo "    claude:   ${CLAUDE_BIN:-not found (install with: npm i -g @anthropic-ai/claude-code)}"
 echo "    grok:     ${GROK_BIN:-not found}"
+echo "    cursor:   ${CURSOR_BIN:-not found}"
 echo "    lark-cli: ${LARK_BIN:-not found (optional — required for Feishu mobile bridge)}"
 
 mkdir -p "${PLUGINS_DIR}" "${SKILLS_DIR}"
@@ -140,9 +167,9 @@ rm -rf "${PLUGINS_DIR}/coding-bridge"
 cp -R "${REPO_DIR}/plugins/coding-bridge" "${PLUGINS_DIR}/coding-bridge"
 chmod +x "${PLUGINS_DIR}/coding-bridge/scripts/"*.mjs
 
-"${NODE_BIN}" --input-type=module - "${PLUGINS_DIR}/coding-bridge/mcp_config.json" "${NODE_BIN}" "${CLAUDE_BIN}" "${ENV_FILE}" "${GROK_BIN}" <<'EOF'
+"${NODE_BIN}" --input-type=module - "${PLUGINS_DIR}/coding-bridge/mcp_config.json" "${NODE_BIN}" "${CLAUDE_BIN}" "${ENV_FILE}" "${GROK_BIN}" "${CURSOR_BIN}" <<'EOF'
 import { readFileSync, writeFileSync } from "node:fs";
-const [cfgPath, nodeBin, claudeBin, envFile, grokBin] = process.argv.slice(2);
+const [cfgPath, nodeBin, claudeBin, envFile, grokBin, cursorBin] = process.argv.slice(2);
 const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
 cfg.mcpServers.models.command = nodeBin;
 cfg.mcpServers.models.env = {
@@ -150,6 +177,7 @@ cfg.mcpServers.models.env = {
   CODING_BRIDGE_ENV: envFile,
   ...(claudeBin ? { CLAUDE_BIN: claudeBin } : {}),
   ...(grokBin ? { GROK_BIN: grokBin } : {}),
+  ...(cursorBin ? { CURSOR_BIN: cursorBin } : {}),
 };
 writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
 EOF
@@ -173,6 +201,7 @@ cat > "${BIN_DIR}/coding-bridge" <<EOF
 set -euo pipefail
 export CLAUDE_BIN=$(printf '%q' "${CLAUDE_BIN:-claude}")
 export GROK_BIN=$(printf '%q' "${GROK_BIN:-grok}")
+${CURSOR_BIN:+export CURSOR_BIN=$(printf '%q' "${CURSOR_BIN}")}
 export CODING_BRIDGE_ENV=$(printf '%q' "${ENV_FILE}")
 exec $(printf '%q %q' "${NODE_BIN}" "${PLUGINS_DIR}/coding-bridge/scripts/coding-mcp-server.mjs") --cli "\$@"
 EOF
@@ -277,7 +306,7 @@ fi
 echo ""
 echo "Done! Next steps:"
 echo "  1. Authenticate Codex OAuth (no OPENAI_API_KEY needed):  codex login"
-echo "  2. Optional: sign in to Grok OAuth:                      grok login (or grok login --device-auth)"
+echo "  2. Optional: sign in to Grok / Cursor CLI OAuth:         grok login | cursor-agent login"
 echo "  3. Add API keys for Anthropic-compatible models in:      ${ENV_FILE}"
 echo "  4. Start a new Antigravity chat and run:                 /all-in-1-swarm <your task>"
 echo "  5. Optional Feishu mobile control (1-step guided setup): all-in-1-swarm-feishu setup (or ./setup_feishu.sh)"

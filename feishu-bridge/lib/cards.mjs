@@ -27,6 +27,7 @@ const AGENT_THEMES = [
   { match: /codex/i, template: "wathet", emoji: "⚡", tagColor: "wathet" },
   { match: /claude|anthropic/i, template: "orange", emoji: "🧠", tagColor: "orange" },
   { match: /grok|xai/i, template: "carmine", emoji: "🚀", tagColor: "carmine" },
+  { match: /cursor/i, template: "wathet", emoji: "🎯", tagColor: "wathet" },
   { match: /glm|zhipu|zai/i, template: "blue", emoji: "🔷", tagColor: "blue" },
   { match: /minimax/i, template: "purple", emoji: "✨", tagColor: "purple" },
   { match: /deepseek/i, template: "turquoise", emoji: "🐋", tagColor: "turquoise" },

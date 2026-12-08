@@ -2,10 +2,13 @@
 /**
  * Zero-dependency MCP stdio server bridging Antigravity (and /swarm workers) to:
  *   - Anthropic native OAuth (`claude login` -> `claude-oauth`)
+ *   - xAI Grok native OAuth (`grok login` -> `grok-oauth`)
+ *   - Cursor Agent CLI native OAuth (`cursor-agent login` -> `cursor-oauth`)
  *   - Anthropic API (`anthropic`)
  *   - Artificial Analysis Top non-Big-3 providers with native Anthropic endpoints:
  *       xAI (`xai`), Z.ai/Zhipu (`glm`), MiniMax (`minimax`),
- *       DeepSeek (`deepseek`), Moonshot AI (`kimi`), Alibaba Cloud (`qwen`)
+ *       DeepSeek (`deepseek`), Moonshot AI (`kimi`), Alibaba Cloud (`qwen`),
+ *       Xiaomi MiMo (`mimo`), Tencent Hunyuan 4 (`hy4`)
  *   - OpenRouter (`openrouter`, Bearer auth mode)
  *   - Any custom `<PREFIX>_*` Anthropic-compatible provider auto-discovered from
  *     ~/.config/coding-bridge.env (`_BASE_URL`, `_API_KEY`, `_MODEL`, `_MODEL_EFFORT`,
@@ -16,12 +19,12 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const SERVER_INFO = {
   name: "coding-bridge",
-  version: "1.4.0",
+  version: "1.5.0",
 };
 
 const DEFAULT_TIMEOUT_SEC = 540;
@@ -43,6 +46,9 @@ const PROVIDER_ALIASES = {
   grok: "xai",
   "grok-build": "grok-oauth",
   "xai-oauth": "grok-oauth",
+  cursor: "cursor-oauth",
+  "cursor-agent": "cursor-oauth",
+  "cursor-cli": "cursor-oauth",
   zai: "glm",
   zhipu: "glm",
   moonshot: "kimi",
@@ -83,6 +89,20 @@ const BUILTIN_PROVIDERS = {
     modelEnvKeys: ["GROK_OAUTH_MODEL"],
     effortEnvKeys: ["GROK_OAUTH_MODEL_EFFORT", "GROK_OAUTH_EFFORT"],
     roleEnvKeys: ["GROK_OAUTH_ROLE"],
+  },
+  "cursor-oauth": {
+    prefix: "CURSOR_OAUTH",
+    label: "Cursor Agent CLI (Native OAuth via `cursor-agent login`)",
+    authMode: "oauth",
+    defaultBaseUrl: "",
+    defaultModel: "", // Empty = let Cursor CLI default apply (or set CURSOR_OAUTH_MODEL=claude-opus-4-8[effort=high] | gpt-6.2-sol-high)
+    defaultEffort: "",
+    defaultRole:
+      "Multi-model software engineering, refactoring, and cross-model code review via Cursor subscription (`cursor-agent` / `agent`)",
+    enabledEnvKeys: ["CURSOR_OAUTH_ENABLED"],
+    modelEnvKeys: ["CURSOR_OAUTH_MODEL", "CURSOR_AGENT_MODEL"],
+    effortEnvKeys: [], // Cursor CLI encodes effort inside the --model slug
+    roleEnvKeys: ["CURSOR_OAUTH_ROLE", "CURSOR_OAUTH_DESCRIPTION"],
   },
   anthropic: {
     prefix: "ANTHROPIC",
@@ -246,6 +266,9 @@ const RESERVED_PREFIXES = new Set([
   "CLAUDE_OAUTH",
   "GROK_OAUTH",
   "GROK_BUILD",
+  "CURSOR_OAUTH",
+  "CURSOR_AGENT",
+  "CURSOR",
   "ANTHROPIC",
   "ANTHROPIC_BRIDGE",
   "CLAUDE_API",
@@ -690,32 +713,76 @@ function maskKey(key) {
   return `${key.slice(0, 6)}...${key.slice(-4)}`;
 }
 
-function resolveClaudeBin() {
-  const candidates = [
-    process.env.CLAUDE_BIN,
-    "/opt/homebrew/bin/claude",
-    "/usr/local/bin/claude",
-    join(homedir(), ".local", "bin", "claude"),
-    join(homedir(), ".npm-global", "bin", "claude"),
-  ].filter(Boolean);
-
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
+function isExecutableFile(candidate) {
+  try {
+    accessSync(candidate, process.platform === "win32" ? constants.F_OK : constants.X_OK);
+    return !statSync(candidate).isDirectory();
+  } catch {
+    return false;
   }
-  return "claude";
+}
+
+function candidateBinNames(baseName) {
+  if (process.platform !== "win32" || /\.(cmd|exe|bat)$/i.test(baseName)) {
+    return [baseName];
+  }
+  return [`${baseName}.cmd`, `${baseName}.exe`, `${baseName}.bat`, baseName];
+}
+
+function findExecutableInDirs(names, dirs) {
+  const seen = new Set();
+  for (const name of names) {
+    const fileNames = candidateBinNames(name);
+    for (const dir of dirs) {
+      if (!dir) continue;
+      for (const fileName of fileNames) {
+        const candidate = join(dir, fileName);
+        if (seen.has(candidate)) continue;
+        seen.add(candidate);
+        if (isExecutableFile(candidate)) return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveClaudeBin() {
+  if (process.env.CLAUDE_BIN) return process.env.CLAUDE_BIN;
+  const dirs = [
+    ...(process.platform !== "win32" ? ["/opt/homebrew/bin", "/usr/local/bin"] : []),
+    join(homedir(), ".local", "bin"),
+    join(homedir(), ".npm-global", "bin"),
+    ...buildBasePathEnv().split(delimiter).filter(Boolean),
+  ];
+  return findExecutableInDirs(["claude"], dirs) || "claude";
 }
 
 function resolveGrokBin() {
   if (process.env.GROK_BIN) return process.env.GROK_BIN;
-  const candidates = [join(homedir(), ".grok", "bin", "grok"),
-    join(homedir(), ".local", "bin", "grok"),
-    ...buildBasePathEnv().split(":").map((dir) => join(dir || ".", "grok"))];
-  return candidates.find((candidate) => {
-    try {
-      accessSync(candidate, constants.X_OK);
-      return !statSync(candidate).isDirectory();
-    } catch { return false; }
-  }) || null;
+  const dirs = [
+    join(homedir(), ".grok", "bin"),
+    join(homedir(), ".local", "bin"),
+    ...buildBasePathEnv().split(delimiter).filter(Boolean),
+  ];
+  return findExecutableInDirs(["grok"], dirs);
+}
+
+function resolveCursorBin() {
+  if (process.env.CURSOR_BIN) return process.env.CURSOR_BIN;
+  if (process.env.CURSOR_AGENT_BIN) return process.env.CURSOR_AGENT_BIN;
+  const dirs = [
+    join(homedir(), ".local", "bin"),
+    join(homedir(), ".cursor", "bin"),
+    ...(process.platform === "win32" && process.env.LOCALAPPDATA
+      ? [
+          join(process.env.LOCALAPPDATA, "cursor-agent"),
+          join(process.env.LOCALAPPDATA, "Programs", "cursor-agent"),
+        ]
+      : []),
+    ...buildBasePathEnv().split(delimiter).filter(Boolean),
+  ];
+  // Prefer `cursor-agent` over the more generic `agent` name across all directories.
+  return findExecutableInDirs(["cursor-agent", "agent"], dirs);
 }
 
 function buildGrokEnv() {
@@ -724,6 +791,13 @@ function buildGrokEnv() {
   delete env.GROK_API_KEY;
   delete env.XAI_BASE_URL;
   delete env.GROK_BASE_URL;
+  return env;
+}
+
+function buildCursorEnv() {
+  const env = { ...process.env, PATH: buildBasePathEnv(), NO_COLOR: "1" };
+  delete env.CURSOR_API_KEY;
+  delete env.GROK_BUILD_API_KEY;
   return env;
 }
 
@@ -745,22 +819,126 @@ async function checkGrokOAuthStatus(grokBin) {
     ...(!loggedIn ? { instructions } : {}) };
 }
 
-function buildBasePathEnv() {
-  const extraPaths = [
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    join(homedir(), ".local", "bin"),
-    join(homedir(), ".grok", "bin"),
-    join(homedir(), ".npm-global", "bin"),
-    "/usr/bin",
-    "/bin",
-  ];
-  const currentPath = process.env.PATH || "";
-  const parts = currentPath ? currentPath.split(":") : [];
-  for (const p of extraPaths) {
-    if (!parts.includes(p)) parts.push(p);
+function stripAnsi(text) {
+  return String(text || "").replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
+}
+
+async function checkCursorOAuthStatus(cursorBin) {
+  const instructions = "Run `cursor-agent login` (or `agent login`).";
+  if (!cursorBin) return { logged_in: false, status: "not_installed", instructions };
+  const res = await runProcess(cursorBin, ["status"], {
+    cwd: homedir(),
+    env: buildCursorEnv(),
+    timeoutSec: 15,
+  });
+  if (res.exitCode === -1 && /Process spawn error/.test(res.stderr)) {
+    return { logged_in: false, status: "not_installed", instructions, error: res.stderr.trim() };
   }
-  return parts.join(":");
+  const combined = stripAnsi(`${res.stdout}\n${res.stderr}`).trim();
+  const explicitlyLoggedOut =
+    /\bnot\s+logged\s+in\b|\bnot\s+authenticated\b|\bunauthenticated\b|\bauthentication\s+required\b|\bplease\s+log\s*in\b/i.test(
+      combined
+    );
+  if (explicitlyLoggedOut) {
+    return {
+      logged_in: false,
+      status: "not_logged_in",
+      instructions,
+      ...(combined ? { raw_status: truncateText(combined, 400) } : {}),
+    };
+  }
+  if (res.exitCode !== 0 || res.timedOut) {
+    return {
+      logged_in: false,
+      status: "check_failed",
+      instructions,
+      error: combined || "cursor-agent status failed",
+    };
+  }
+  try {
+    const parsed = JSON.parse(stripAnsi(res.stdout).trim());
+    if (parsed && typeof parsed === "object") {
+      const loggedIn = Boolean(parsed.loggedIn ?? parsed.logged_in ?? parsed.authenticated);
+      return {
+        logged_in: loggedIn,
+        status: loggedIn ? "verified" : "not_logged_in",
+        ...(parsed.email ? { email: parsed.email } : {}),
+        ...(!loggedIn ? { instructions } : {}),
+      };
+    }
+  } catch {}
+
+  const loggedIn = /\blogged\s+in\b|\bauthenticated\b/i.test(combined);
+  if (!loggedIn) {
+    return {
+      logged_in: false,
+      status: "check_failed",
+      instructions,
+      error: combined
+        ? `Unrecognized status output (ensure binary is Cursor Agent CLI): ${truncateText(combined, 300)}`
+        : "Empty status output from cursor-agent status",
+    };
+  }
+  const emailMatch = combined.match(/\b([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})\b/i);
+  return {
+    logged_in: true,
+    status: "verified",
+    ...(emailMatch ? { email: emailMatch[1] } : {}),
+    raw_status: truncateText(combined, 400),
+  };
+}
+
+async function listCursorModels(cursorBin) {
+  if (!cursorBin) return [];
+  const res = await runProcess(cursorBin, ["models"], {
+    cwd: homedir(),
+    env: buildCursorEnv(),
+    timeoutSec: 15,
+  });
+  if (res.exitCode !== 0 || res.timedOut) return [];
+  const clean = stripAnsi(res.stdout);
+  const models = [];
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^available\s+models\b/i.test(line) || /^loading\b/i.test(line)) continue;
+    const m = line.match(/^([a-zA-Z0-9][a-zA-Z0-9._:/\[\]=+-]*)\s+-\s+/);
+    if (m && !models.includes(m[1])) {
+      models.push(m[1]);
+    }
+  }
+  return models;
+}
+
+function buildBasePathEnv() {
+  const extraPaths =
+    process.platform === "win32"
+      ? [
+          join(homedir(), ".local", "bin"),
+          join(homedir(), ".cursor", "bin"),
+          join(homedir(), ".grok", "bin"),
+          ...(process.env.LOCALAPPDATA
+            ? [
+                join(process.env.LOCALAPPDATA, "cursor-agent"),
+                join(process.env.LOCALAPPDATA, "Programs", "cursor-agent"),
+              ]
+            : []),
+        ]
+      : [
+          "/opt/homebrew/bin",
+          "/usr/local/bin",
+          join(homedir(), ".local", "bin"),
+          join(homedir(), ".cursor", "bin"),
+          join(homedir(), ".grok", "bin"),
+          join(homedir(), ".npm-global", "bin"),
+          "/usr/bin",
+          "/bin",
+        ];
+  const currentPath = process.env.PATH || process.env.Path || "";
+  const parts = currentPath ? currentPath.split(delimiter) : [];
+  for (const p of extraPaths) {
+    if (p && !parts.includes(p)) parts.push(p);
+  }
+  return parts.join(delimiter);
 }
 
 function buildProviderEnv({ authMode, baseUrl, apiKey, model }) {
@@ -872,10 +1050,12 @@ function truncateText(str, maxChars = MAX_MESSAGE_CHARS) {
 
 function runProcess(bin, args, { cwd, env, stdinText, timeoutSec }) {
   return new Promise((resolve) => {
+    const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
     const child = spawn(bin, args, {
       cwd,
       env: env || { ...process.env, PATH: buildBasePathEnv(), NO_COLOR: "1" },
       stdio: ["pipe", "pipe", "pipe"],
+      ...(useShell ? { shell: true } : {}),
     });
 
     let stdout = "";
@@ -1071,6 +1251,83 @@ async function runGrok({ cfg, cwd, prompt, model, effort, mode, timeoutSec, sess
   return { isError: !ok, text: JSON.stringify(payload, null, 2) };
 }
 
+async function runCursor({ cfg, cwd, prompt, model, effort, mode, timeoutSec, sessionId }) {
+  const cursorBin = resolveCursorBin();
+  if (!cursorBin) {
+    throw new Error("Cursor Agent CLI (`cursor-agent` / `agent`) is not installed.");
+  }
+  const args = ["-p", "--output-format", "json", "--workspace", cwd, "--trust"];
+  if (model) args.push("--model", model);
+  if (sessionId) args.push("--resume", sessionId);
+  if (mode === "readonly") {
+    args.push("--mode", "plan");
+  } else if (mode === "accept-edits") {
+    args.push("--force", "--sandbox", "enabled");
+  } else {
+    args.push("--force");
+  }
+
+  const proc = await runProcess(cursorBin, args, {
+    cwd,
+    env: buildCursorEnv(),
+    stdinText: prompt,
+    timeoutSec,
+  });
+
+  const parsed = parseClaudeJsonOutput(proc.stdout);
+  const isCursorError =
+    Boolean(parsed?.is_error) ||
+    parsed?.type === "error" ||
+    parsed?.subtype === "error";
+  const hasValidResult = Boolean(parsed && typeof parsed.result === "string");
+  const ok = !proc.timedOut && proc.exitCode === 0 && !isCursorError && hasValidResult;
+
+  const payload = {
+    ok,
+    provider: cfg.provider,
+    auth_mode: "oauth",
+    model: model || "(cursor-cli-default)",
+    effort: null,
+    ...(effort
+      ? {
+          effort_note:
+            "Cursor CLI encodes reasoning effort inside the --model slug (e.g. 'claude-opus-4-8[effort=high]' or 'gpt-6.2-sol-high'); standalone effort parameter was ignored.",
+        }
+      : {}),
+    base_url: null,
+    cwd,
+    session_id: parsed?.session_id || sessionId || null,
+    request_id: parsed?.request_id || null,
+    exit_code: proc.exitCode,
+    timed_out: proc.timedOut,
+    duration_ms: parsed?.duration_ms ?? null,
+    duration_api_ms: parsed?.duration_api_ms ?? null,
+    final_message: truncateText(hasValidResult ? parsed.result.trim() : ""),
+    usage: parsed?.usage || null,
+  };
+
+  if (!ok) {
+    const errParts = [];
+    if (isCursorError) {
+      const msg = parsed?.result || parsed?.message || parsed?.error;
+      if (msg) errParts.push(truncateText(String(msg), 4000));
+    }
+    if (proc.stderr.trim()) {
+      errParts.push(truncateText(proc.stderr.trim(), 4000));
+    }
+    if (errParts.length === 0) {
+      const reason = hasValidResult
+        ? `Cursor process failed (exit code ${proc.exitCode}${proc.timedOut ? ", timed out" : ""})`
+        : `Unexpected Cursor JSON output (exit code ${proc.exitCode})`;
+      const output = proc.stdout.trim();
+      errParts.push(output ? `${reason}: ${truncateText(output, 4000)}` : reason);
+    }
+    payload.errors = errParts;
+  }
+
+  return { isError: !ok, text: JSON.stringify(payload, null, 2) };
+}
+
 async function pingEndpoint(baseUrl) {
   const targetUrl = `${baseUrl.replace(/\/+$/, "")}/v1/messages`;
   const start = Date.now();
@@ -1101,11 +1358,14 @@ async function pingEndpoint(baseUrl) {
 async function handleBridgeStatus(input) {
   const claudeBin = resolveClaudeBin();
   const grokBin = resolveGrokBin();
-  const [ver, oauthStatus, grokVer, grokStatus] = await Promise.all([
+  const cursorBin = resolveCursorBin();
+  const [ver, oauthStatus, grokVer, grokStatus, cursorVer, cursorStatus] = await Promise.all([
     runProcess(claudeBin, ["--version"], { cwd: homedir(), timeoutSec: 15 }),
     checkClaudeOAuthStatus(claudeBin),
     grokBin ? runProcess(grokBin, ["--version"], { cwd: homedir(), env: buildGrokEnv(), timeoutSec: 15 }) : null,
     checkGrokOAuthStatus(grokBin),
+    cursorBin ? runProcess(cursorBin, ["--version"], { cwd: homedir(), env: buildCursorEnv(), timeoutSec: 15 }) : null,
+    checkCursorOAuthStatus(cursorBin),
   ]);
 
   const allProviders = discoverAllProviders();
@@ -1117,21 +1377,38 @@ async function handleBridgeStatus(input) {
 
   const claudeAvailable = ver.exitCode === 0;
   const grokAvailable = grokVer?.exitCode === 0;
+  const cursorAvailable = cursorVer?.exitCode === 0;
+  const cursorModels =
+    cursorAvailable && cursorStatus.logged_in ? await listCursorModels(cursorBin) : [];
   const entries = [...allProviders.values()];
   const results = await Promise.all(
     entries.map(async (cfg) => {
       if (cfg.authMode === "oauth") {
         const isGrok = cfg.provider === "grok-oauth";
-        const cliAvailable = isGrok ? grokAvailable : claudeAvailable;
-        const status = isGrok ? grokStatus : oauthStatus;
+        const isCursor = cfg.provider === "cursor-oauth";
+        const cliAvailable = isGrok
+          ? grokAvailable
+          : isCursor
+            ? cursorAvailable
+            : claudeAvailable;
+        const status = isGrok
+          ? grokStatus
+          : isCursor
+            ? cursorStatus
+            : oauthStatus;
         const isReady = cliAvailable && !cfg.disabledByConfig && Boolean(status.logged_in);
         const checkStatus = cfg.disabledByConfig
           ? "disabled"
           : !cliAvailable
-            ? (isGrok ? "grok_cli_missing" : "claude_cli_missing")
+            ? (isGrok ? "grok_cli_missing" : isCursor ? "cursor_cli_missing" : "claude_cli_missing")
             : status.logged_in
               ? "verified"
               : (status.status || "not_logged_in");
+        const defaultModelFallback = isGrok
+          ? "(grok-cli-default)"
+          : isCursor
+            ? "(cursor-cli-default)"
+            : "(claude-cli-default)";
         return [
           cfg.provider,
           {
@@ -1142,9 +1419,10 @@ async function handleBridgeStatus(input) {
             configured: isReady,
             disabled_by_config: cfg.disabledByConfig,
             base_url: cfg.baseUrl,
-            default_model: cfg.defaultModel || (isGrok ? "(grok-cli-default)" : "(claude-cli-default)"),
+            default_model: cfg.defaultModel || defaultModelFallback,
             default_effort: cfg.defaultEffort || null,
             ...(cfg.effortWarning ? { effort_warning: cfg.effortWarning } : {}),
+            ...(isCursor && cursorModels.length > 0 ? { available_models: cursorModels } : {}),
             role_hint: cfg.roleHint,
             suggested_worker_name: cfg.suggestedWorkerName,
             oauth_status: status,
@@ -1240,9 +1518,11 @@ async function handleBridgeStatus(input) {
     .map(([slug]) => slug);
 
   return {
-    isError: !claudeAvailable && !grokAvailable,
+    isError: !claudeAvailable && !grokAvailable && !cursorAvailable,
     text: JSON.stringify(
       {
+        cursor_bin: cursorAvailable ? cursorBin : null,
+        cursor_version: cursorAvailable ? (cursorVer.stdout || cursorVer.stderr).trim() : null,
         grok_bin: grokAvailable ? grokBin : null,
         grok_version: grokAvailable ? (grokVer.stdout || grokVer.stderr).trim() : null,
         claude_bin: claudeBin,
@@ -1272,6 +1552,11 @@ async function assertProviderReady(cfg) {
     if (cfg.provider === "grok-oauth") {
       const status = await checkGrokOAuthStatus(resolveGrokBin());
       if (!status.logged_in) throw new Error(`Grok OAuth ${status.status}. ${status.instructions}${status.error ? ` ${status.error}` : ""}`);
+      return;
+    }
+    if (cfg.provider === "cursor-oauth") {
+      const status = await checkCursorOAuthStatus(resolveCursorBin());
+      if (!status.logged_in) throw new Error(`Cursor OAuth ${status.status}. ${status.instructions}${status.error ? ` ${status.error}` : ""}`);
       return;
     }
     const status = await checkClaudeOAuthStatus(resolveClaudeBin());
@@ -1313,6 +1598,10 @@ async function handleAgentRun(input) {
   if (cfg.provider === "grok-oauth") {
     if (ephemeral) throw new Error("Grok CLI does not support ephemeral sessions; omit ephemeral or use another provider.");
     return runGrok({ cfg, cwd, prompt: input.prompt, model, effort, mode, timeoutSec, allowWebSearch: input.allow_web_search === true });
+  }
+  if (cfg.provider === "cursor-oauth") {
+    if (ephemeral) throw new Error("Cursor CLI does not support ephemeral sessions; omit ephemeral or use another provider.");
+    return runCursor({ cfg, cwd, prompt: input.prompt, model, effort, mode, timeoutSec });
   }
 
   const args = buildBaseClaudeArgs({
@@ -1380,6 +1669,9 @@ async function handleAgentReply(input) {
   if (cfg.provider === "grok-oauth") {
     return runGrok({ cfg, cwd, prompt: input.prompt, model, effort, mode, timeoutSec, sessionId, allowWebSearch: input.allow_web_search === true });
   }
+  if (cfg.provider === "cursor-oauth") {
+    return runCursor({ cfg, cwd, prompt: input.prompt, model, effort, mode, timeoutSec, sessionId });
+  }
 
   const args = buildBaseClaudeArgs({
     authMode: cfg.authMode,
@@ -1418,13 +1710,13 @@ async function handleAgentReply(input) {
   });
 }
 
-// Grok's read-only tool allowlist deliberately excludes terminal commands, so
-// collect the requested Git changes before starting the sandboxed reviewer.
-async function collectGrokReviewDiff(cwd, target, input) {
+// Read-only sandboxed CLIs (Grok read-only allowlist, Cursor plan mode) may restrict
+// terminal commands, so collect the requested Git changes before starting the reviewer.
+async function collectReviewDiff(cwd, target, input, label = "Grok") {
   async function git(args) {
     const result = await runProcess("git", args, { cwd, timeoutSec: 15 });
     if (result.exitCode !== 0 || result.timedOut) {
-      throw new Error(`Unable to prepare Grok review: ${result.stderr.trim() || "git command failed"}`);
+      throw new Error(`Unable to prepare ${label} review: ${result.stderr.trim() || "git command failed"}`);
     }
     return result.stdout;
   }
@@ -1497,9 +1789,14 @@ async function handleAgentReview(input) {
     if (Buffer.byteLength(reviewPrompt, "utf8") > 16000) {
       throw new Error("Grok review instructions exceed 16,000 bytes; shorten the review prompt.");
     }
-    const diff = await collectGrokReviewDiff(cwd, target, input);
+    const diff = await collectReviewDiff(cwd, target, input, "Grok");
     const prompt = `${reviewPrompt}\n\nTerminal access is disabled. Review the supplied Git output below; do not attempt Git commands.\n\n${diff}`;
     return runGrok({ cfg, cwd, prompt, model, effort, mode: "readonly", timeoutSec });
+  }
+  if (cfg.provider === "cursor-oauth") {
+    const diff = await collectReviewDiff(cwd, target, input, "Cursor");
+    const prompt = `${reviewPrompt}\n\nReview the supplied Git output below (running in read-only plan mode; do not modify files).\n\n${diff}`;
+    return runCursor({ cfg, cwd, prompt, model, effort, mode: "readonly", timeoutSec });
   }
 
   const args = buildBaseClaudeArgs({
@@ -1539,7 +1836,7 @@ const TOOLS = [
   {
     name: "coding_bridge_status",
     description:
-      "Hot-discover all 12 built-in providers (`grok-oauth` via `grok login`, `claude-oauth` via `claude login`, `anthropic`, `xai`, `glm`, `minimax`, `deepseek`, `kimi`, `qwen`, `mimo`, `hy4`, `openrouter`) plus any custom `<PREFIX>_*` Anthropic-compatible providers from ~/.config/coding-bridge.env. On first sight of any newly configured/changed API provider (when `verify_new` is true, default), runs a fast 16-token Anthropic `/v1/messages` handshake probe and caches verified providers.",
+      "Hot-discover all 13 built-in providers (`claude-oauth` via `claude login`, `grok-oauth` via `grok login`, `cursor-oauth` via `cursor-agent login`, `anthropic`, `xai`, `glm`, `minimax`, `deepseek`, `kimi`, `qwen`, `mimo`, `hy4`, `openrouter`) plus any custom `<PREFIX>_*` Anthropic-compatible providers from ~/.config/coding-bridge.env. On first sight of any newly configured/changed API provider (when `verify_new` is true, default), runs a fast 16-token Anthropic `/v1/messages` handshake probe and caches verified providers.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1568,14 +1865,14 @@ const TOOLS = [
   {
     name: "coding_agent_run",
     description:
-      "Run a coding or research task using any ready built-in provider (`'grok-oauth'`, `'claude-oauth'`, `'anthropic'`, `'xai'`, `'glm'`, `'minimax'`, `'deepseek'`, `'kimi'`, `'qwen'`, `'mimo'`, `'hy4'`, `'openrouter'`) or any custom `<PREFIX>_*` provider discovered from ~/.config/coding-bridge.env via `grok -p` for Grok OAuth or isolated `claude -p` for other providers. Returns a `session_id` for `coding_agent_reply`.",
+      "Run a coding or research task using any ready built-in provider (`'claude-oauth'`, `'grok-oauth'`, `'cursor-oauth'`, `'anthropic'`, `'xai'`, `'glm'`, `'minimax'`, `'deepseek'`, `'kimi'`, `'qwen'`, `'mimo'`, `'hy4'`, `'openrouter'`) or any custom `<PREFIX>_*` provider discovered from ~/.config/coding-bridge.env via `grok -p` for Grok OAuth, `cursor-agent -p` for Cursor OAuth, or isolated `claude -p` for other providers. Returns a `session_id` for `coding_agent_reply`.",
     inputSchema: {
       type: "object",
       properties: {
         provider: {
           type: "string",
           description:
-            "Target provider slug (built-in: 'grok-oauth', 'claude-oauth', 'anthropic', 'xai', 'glm', 'minimax', 'deepseek', 'kimi', 'qwen', 'mimo', 'hy4', 'openrouter'; or any custom prefix defined in ~/.config/coding-bridge.env). Call `coding_bridge_status` to list ready providers.",
+            "Target provider slug (built-in: 'claude-oauth', 'grok-oauth', 'cursor-oauth', 'anthropic', 'xai', 'glm', 'minimax', 'deepseek', 'kimi', 'qwen', 'mimo', 'hy4', 'openrouter'; aliases include 'cursor'/'cursor-agent'; or any custom prefix defined in ~/.config/coding-bridge.env). Call `coding_bridge_status` to list ready providers.",
         },
         prompt: {
           type: "string",
@@ -1609,7 +1906,7 @@ const TOOLS = [
           type: "boolean",
           default: false,
           description:
-            "If true, do not persist the session (disables `coding_agent_reply`). Unsupported by grok-oauth. Default false.",
+            "If true, do not persist the session (disables `coding_agent_reply`). Unsupported by grok-oauth and cursor-oauth. Default false.",
         },
         allow_web_search: {
           type: "boolean",
@@ -1692,7 +1989,7 @@ const TOOLS = [
         provider: {
           type: "string",
           description:
-            "Reviewer provider slug (e.g. 'grok-oauth', 'claude-oauth', 'anthropic', 'xai', 'glm', 'minimax', 'deepseek', 'kimi', 'qwen', 'openrouter', or any custom provider).",
+            "Reviewer provider slug (e.g. 'claude-oauth', 'grok-oauth', 'cursor-oauth', 'anthropic', 'xai', 'glm', 'minimax', 'deepseek', 'kimi', 'qwen', 'mimo', 'hy4', 'openrouter', or any custom provider).",
         },
         cwd: {
           type: "string",

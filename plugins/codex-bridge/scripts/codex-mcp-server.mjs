@@ -7,7 +7,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
 const SERVER_INFO = {
@@ -20,22 +20,28 @@ const MAX_TIMEOUT_SEC = 590;
 const MAX_MESSAGE_CHARS = 32000;
 
 function buildEnv() {
-  const extraPaths = [
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    join(homedir(), ".local", "bin"),
-    join(homedir(), ".npm-global", "bin"),
-    "/usr/bin",
-    "/bin",
-  ];
-  const currentPath = process.env.PATH || "";
-  const parts = currentPath ? currentPath.split(":") : [];
+  const extraPaths =
+    process.platform === "win32"
+      ? [
+          join(homedir(), ".local", "bin"),
+          join(homedir(), ".npm-global", "bin"),
+        ]
+      : [
+          "/opt/homebrew/bin",
+          "/usr/local/bin",
+          join(homedir(), ".local", "bin"),
+          join(homedir(), ".npm-global", "bin"),
+          "/usr/bin",
+          "/bin",
+        ];
+  const currentPath = process.env.PATH || process.env.Path || "";
+  const parts = currentPath ? currentPath.split(delimiter) : [];
   for (const p of extraPaths) {
-    if (!parts.includes(p)) parts.push(p);
+    if (p && !parts.includes(p)) parts.push(p);
   }
   return {
     ...process.env,
-    PATH: parts.join(":"),
+    PATH: parts.join(delimiter),
     NO_COLOR: "1",
   };
 }

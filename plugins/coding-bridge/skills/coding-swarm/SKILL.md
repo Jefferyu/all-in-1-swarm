@@ -1,6 +1,6 @@
 ---
 name: coding-swarm
-description: Delegate coding, long-context analysis, or independent code review to Claude OAuth (`claude login`), Grok OAuth (`grok login`), Anthropic API, xAI Grok, GLM-5.4, MiniMax-M4, DeepSeek, Kimi, Qwen, OpenRouter, and any custom Anthropic-compatible `<PREFIX>_*` provider via the coding-bridge MCP tools—especially inside /swarm and /all-in-1-swarm workflows.
+description: Delegate coding, long-context analysis, or independent code review to Claude OAuth (`claude login`), Grok OAuth (`grok login`), Cursor Agent CLI OAuth (`cursor-agent login`), Anthropic API, xAI Grok, GLM-5.4, MiniMax-M4, DeepSeek, Kimi, Qwen, OpenRouter, and any custom Anthropic-compatible `<PREFIX>_*` provider via the coding-bridge MCP tools—especially inside /swarm and /all-in-1-swarm workflows.
 ---
 
 # Coding Bridge Swarm Playbook (Multi-Provider Anthropic Pool)
@@ -8,6 +8,7 @@ description: Delegate coding, long-context analysis, or independent code review 
 Use the `coding-bridge` MCP tools (`coding_bridge_status`, `coding_agent_run`, `coding_agent_reply`, `coding_agent_review`) to delegate implementation, repository-scale reasoning, or cross-model review across:
 - **Anthropic Native OAuth (`claude-oauth`)** — uses your local `claude login` subscription cleanly (no `--bare`, isolated from hooks/settings/MCPs, clears API key overrides)
 - **Grok Native OAuth (`grok-oauth`)** — uses `grok login` (or `grok login --device-auth`); aliases `grok-build` and `xai-oauth`. The `grok` alias remains the API-key provider `xai`. Grok subprocesses clear API key overrides.
+- **Cursor Agent CLI Native OAuth (`cursor-oauth`)** — uses `cursor-agent login` (or `agent login`); aliases `cursor`, `cursor-agent`, `cursor-cli`. Exposes multiple frontier model families under a single Cursor subscription (`available_models` from `cursor-agent models`); effort is encoded in the `--model` slug (e.g., `claude-opus-4-8[effort=high]` or `gpt-6.2-sol-high`). Subprocesses clear `CURSOR_API_KEY` and `GROK_BUILD_API_KEY`.
 - **Anthropic Direct API (`anthropic`)** — official `https://api.anthropic.com` (`--bare` isolated, coexists with `claude-oauth`)
 - **Artificial Analysis Top non-Big-3 providers**: `xai` (`grok-4.7`), `glm` (`glm-5.4`), `minimax` (`MiniMax-M4`), `deepseek` (`deepseek-flash`), `kimi` (`kimi-k3.1-pro`), `qwen` (`qwen4-max`), `mimo` (`mimo-v2.6-pro`), `hy4` (`hy4`)
 - **OpenRouter (`openrouter`)** — Bearer auth mode (`https://openrouter.ai/api`), routing any OpenRouter model slug over Anthropic Messages API
@@ -15,10 +16,10 @@ Use the `coding-bridge` MCP tools (`coding_bridge_status`, `coding_agent_run`, `
 
 ## Available Tools
 
-- `coding_bridge_status`: Checks `claude auth status` (for `claude-oauth`) and `grok models` without API keys (for `grok-oauth`) and hot-discovers all built-in and custom `<PREFIX>_*` providers from `~/.config/coding-bridge.env`. By default (`verify_new: true`), runs a fast 16-token Anthropic `/v1/messages` handshake once for any newly added or changed API provider (cached on success).
-- `coding_agent_run`: Run a task on any ready `provider` slug in a target `cwd` (`mode`: `"edit"` | `"readonly"` | `"accept-edits"`). `WebSearch`/`WebFetch` are disabled by default so web lookups stay on Antigravity's native Google Search. Returns `session_id`.
+- `coding_bridge_status`: Checks `claude auth status` (for `claude-oauth`), `grok models` without API keys (for `grok-oauth`), and `cursor-agent status` + `cursor-agent models` without API keys (for `cursor-oauth`), and hot-discovers all built-in and custom `<PREFIX>_*` providers from `~/.config/coding-bridge.env`. By default (`verify_new: true`), runs a fast 16-token Anthropic `/v1/messages` handshake once for any newly added or changed API provider (cached on success).
+- `coding_agent_run`: Run a task on any ready `provider` slug in a target `cwd` (`mode`: `"edit"` | `"readonly"` | `"accept-edits"`). `WebSearch`/`WebFetch` are disabled by default for Claude/Grok providers so web lookups stay on Antigravity's native Google Search. Returns `session_id`.
 - `coding_agent_reply`: Continue an existing `session_id` on the same `provider` and `cwd`.
-- `coding_agent_review`: Run a strict read-only review on `uncommitted`, `base` branch, or `commit` SHA using any ready `provider`. Grok read-only mode disables terminal access; the bridge supplies the Git diff, excluding untracked file contents. Grok does not support `ephemeral: true`.
+- `coding_agent_review`: Run a strict read-only review on `uncommitted`, `base` branch, or `commit` SHA using any ready `provider`. Grok read-only mode disables terminal access and Cursor review runs in `--trust --mode plan`; for both, the bridge supplies the Git diff inline (excluding untracked file contents). Neither Grok nor Cursor supports `ephemeral: true`.
 
 ## Rules When Used Inside `/swarm`
 
