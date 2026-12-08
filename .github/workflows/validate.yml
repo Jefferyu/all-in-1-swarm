@@ -141,6 +141,7 @@ jobs:
                       assert status["ready_providers"] == [], status["ready_providers"]
                       assert status["ready_worker_names"] == [], status["ready_worker_names"]
                       assert status["providers"]["claude-oauth"]["anthropic_check"]["ok"] is False
+                      assert status["providers"]["cursor-oauth"]["anthropic_check"]["ok"] is False
                       assert status["providers"]["glm"]["anthropic_check"]["ok"] is False
           PY
 
@@ -238,6 +239,146 @@ jobs:
               config.write_text('GROK_OAUTH_ENABLED=false\n')
               code, status = call("status", {"verify_new": False})
               assert status['providers']['grok-oauth']['anthropic_check']['status'] == 'disabled'
+          PY
+
+      - name: Test Cursor OAuth dispatch
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          from tempfile import TemporaryDirectory
+
+          script = "plugins/coding-bridge/scripts/coding-mcp-server.mjs"
+          with TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              cursor = root / "cursor-agent"
+              cursor.write_text("""#!/usr/bin/env python3
+          import json, os, sys
+          assert all(name not in os.environ for name in ('CURSOR_API_KEY', 'GROK_BUILD_API_KEY'))
+          args = sys.argv[1:]
+          stdin_text = sys.stdin.read() if not sys.stdin.isatty() else ''
+          with open(os.environ['CURSOR_TEST_LOG'], 'a') as out:
+              out.write(json.dumps({'args': args, 'stdin': stdin_text}) + '\\n')
+          if args == ['--version']:
+              print('2026.12.01-2cce722')
+          elif args == ['status']:
+              if os.environ.get('CURSOR_TEST_LOGGED_OUT'):
+                  print('Not logged in. Run cursor-agent login.')
+                  sys.exit(1)
+              elif os.environ.get('CURSOR_TEST_UNKNOWN_STATUS'):
+                  print('Usage: unrelated-agent status')
+              else:
+                  print('\\x1b[32m✓\\x1b[0m Logged in as dev@example.com')
+          elif args == ['models']:
+              print('Available models\\n\\nauto - Auto\\nclaude-opus-4-8[effort=high] - Claude Opus 4.8 (High)  (current)\\ngpt-6.2-sol-high - GPT-6.2 Sol High  (default)')
+          elif os.environ.get('CURSOR_TEST_ERROR'):
+              print(json.dumps({'type': 'result', 'subtype': 'error', 'is_error': True, 'result': 'cursor boom'}))
+          elif os.environ.get('CURSOR_TEST_UNEXPECTED'):
+              print(json.dumps({'unexpected': True}))
+          else:
+              print(json.dumps({
+                  'type': 'result',
+                  'subtype': 'success',
+                  'is_error': False,
+                  'duration_ms': 6571,
+                  'duration_api_ms': 6500,
+                  'result': 'OK',
+                  'session_id': 'cursor-sess-1',
+                  'request_id': 'cursor-req-1',
+                  'usage': {
+                      'inputTokens': 9387,
+                      'outputTokens': 70,
+                      'cacheReadTokens': 4864,
+                      'cacheWriteTokens': 0,
+                      'reasoningTokens': 69,
+                  },
+              }))
+          """)
+              cursor.chmod(0o755)
+              config = root / "bridge.env"
+              config.write_text("CURSOR_OAUTH_MODEL=claude-opus-4-8[effort=high]\nCURSOR_API_KEY=ignored\nCURSOR_AGENT_MODEL=ignored\n")
+              env = dict(os.environ, HOME=tmp, CURSOR_BIN=str(cursor), CODING_BRIDGE_ENV=str(config),
+                         CLAUDE_BIN="/nonexistent", GROK_BIN="/nonexistent",
+                         CURSOR_TEST_LOG=str(root / "log"), CURSOR_API_KEY="test", GROK_BUILD_API_KEY="test")
+              def call(name, args, extra=None):
+                  result = subprocess.run(["node", script, "--cli", name, "--args", json.dumps(args)],
+                                          env=dict(env, **(extra or {})), capture_output=True, text=True, timeout=30)
+                  return result.returncode, json.loads(result.stdout)
+              code, status = call("status", {"verify_new": False})
+              assert code == 0, status
+              assert "cursor-oauth" in status["ready_providers"]
+              assert status["cursor_bin"] == str(cursor)
+              assert status["cursor_version"] == "2026.12.01-2cce722"
+              assert "cursor" not in status["custom_providers_discovered"]
+              assert "cursor-agent" not in status["custom_providers_discovered"]
+              cprov = status["providers"]["cursor-oauth"]
+              assert cprov["suggested_worker_name"] == "cursor-oauth-worker"
+              assert cprov["oauth_status"]["email"] == "dev@example.com"
+              assert cprov["available_models"] == ["auto", "claude-opus-4-8[effort=high]", "gpt-6.2-sol-high"]
+
+              code, result = call("run", {"provider": "cursor", "cwd": tmp, "prompt": "hello cursor", "effort": "high"})
+              assert code == 0 and result["provider"] == "cursor-oauth" and result["session_id"] == "cursor-sess-1"
+              assert result["request_id"] == "cursor-req-1" and result["duration_api_ms"] == 6500
+              assert result["usage"]["cacheReadTokens"] == 4864 and result["effort"] is None and "effort_note" in result
+              entry = json.loads((root / "log").read_text().splitlines()[-1])
+              assert entry["args"] == ['-p', '--output-format', 'json', '--workspace', tmp, '--trust', '--model', 'claude-opus-4-8[effort=high]', '--force']
+              assert entry["stdin"] == "hello cursor"
+
+              code, result = call("run", {"provider": "cursor-agent", "cwd": tmp, "prompt": "hi", "ephemeral": True})
+              assert code == 1 and "ephemeral" in result["error"]
+
+              code, result = call("reply", {"provider": "cursor-agent", "cwd": tmp, "prompt": "follow up", "session_id": "cursor-sess-1", "model": "gpt-6.2-sol-high", "mode": "accept-edits"})
+              assert code == 0 and result["session_id"] == "cursor-sess-1"
+              entry = json.loads((root / "log").read_text().splitlines()[-1])
+              assert entry["args"] == ['-p', '--output-format', 'json', '--workspace', tmp, '--trust', '--model', 'gpt-6.2-sol-high', '--resume', 'cursor-sess-1', '--force', '--sandbox', 'enabled']
+              assert entry["stdin"] == "follow up"
+
+              subprocess.run(['git', 'init', '-q', tmp], check=True)
+              (root / 'reviewed.txt').write_text('cursor staged review content\n')
+              subprocess.run(['git', '-C', tmp, 'add', 'reviewed.txt'], check=True)
+              code, result = call("review", {"provider": "cursor-oauth", "cwd": tmp, "model": "gpt-6.2-sol-high"})
+              entry = json.loads((root / "log").read_text().splitlines()[-1])
+              assert code == 0 and '--trust' in entry["args"] and ['--mode', 'plan'] == entry["args"][entry["args"].index('--mode'):entry["args"].index('--mode')+2]
+              assert '--force' not in entry["args"]
+              assert 'cursor staged review content' in entry["stdin"]
+
+              (root / 'reviewed.txt').write_text('多字节内容\n' * 15000)
+              subprocess.run(['git', '-C', tmp, 'add', 'reviewed.txt'], check=True)
+              code, result = call("review", {"provider": "cursor-oauth", "cwd": tmp})
+              entry = json.loads((root / "log").read_text().splitlines()[-1])
+              assert code == 0 and '[Git output truncated;' in entry["stdin"]
+
+              code, result = call("run", {"provider": "cursor-oauth", "cwd": tmp, "prompt": "x"}, {"CURSOR_TEST_ERROR": "1"})
+              assert code == 1 and result["errors"] == ["cursor boom"]
+              code, result = call("run", {"provider": "cursor-oauth", "cwd": tmp, "prompt": "x"}, {"CURSOR_TEST_UNEXPECTED": "1"})
+              assert code == 1 and result["errors"] and "Unexpected Cursor JSON output" in result["errors"][0]
+
+              code, status = call("status", {"verify_new": False}, {"CURSOR_TEST_LOGGED_OUT": "1"})
+              assert status["providers"]["cursor-oauth"]["oauth_status"]["status"] == "not_logged_in"
+              assert "cursor-oauth" not in status["ready_providers"]
+              code, status = call("status", {"verify_new": False}, {"CURSOR_TEST_UNKNOWN_STATUS": "1"})
+              assert status["providers"]["cursor-oauth"]["oauth_status"]["status"] == "check_failed"
+              assert "cursor-oauth" not in status["ready_providers"]
+              code, status = call("status", {"verify_new": False}, {"CURSOR_BIN": "/nonexistent"})
+              assert status["cursor_bin"] is None and status["cursor_version"] is None
+              assert status["providers"]["cursor-oauth"]["oauth_status"]["status"] == "not_installed"
+
+              # Auto-discovery ignores directories named cursor-agent and falls back to ~/.local/bin/agent
+              (root / ".local/bin/cursor-agent").mkdir(parents=True)
+              fallback = root / ".local/bin/agent"
+              fallback.write_text(cursor.read_text())
+              fallback.chmod(0o755)
+              discovery_env = dict(env)
+              del discovery_env["CURSOR_BIN"]
+              discovered = subprocess.run(["node", script, "--cli", "status", "--args", '{"verify_new":false}'],
+                                          env=discovery_env, capture_output=True, text=True, timeout=30)
+              assert json.loads(discovered.stdout)["cursor_bin"] == str(fallback)
+
+              config.write_text("CURSOR_OAUTH_ENABLED=false\n")
+              code, status = call("status", {"verify_new": False})
+              assert status["providers"]["cursor-oauth"]["anthropic_check"]["status"] == "disabled"
           PY
 
       - name: Smoke test piped installer
