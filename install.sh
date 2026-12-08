@@ -47,7 +47,9 @@ fi
 AGY_CONFIG_DIR="${HOME}/.gemini/config"
 PLUGINS_DIR="${AGY_CONFIG_DIR}/plugins"
 SKILLS_DIR="${AGY_CONFIG_DIR}/skills"
+FEISHU_BRIDGE_DIR="${AGY_CONFIG_DIR}/feishu-bridge"
 ENV_FILE="${HOME}/.config/coding-bridge.env"
+FEISHU_ENV_FILE="${HOME}/.config/feishu-bridge.env"
 
 find_binary() {
   local path
@@ -61,7 +63,25 @@ find_binary() {
 NODE_BIN="$(find_binary node)"
 CODEX_BIN="$(find_binary codex)"
 CLAUDE_BIN="$(find_binary claude)"
-AGY_BIN="$(find_binary agy)"
+
+resolve_optional_binary() {
+  local explicit="$1"
+  local default_name="$2"
+  if [[ -n "${explicit}" ]]; then
+    if [[ "${explicit}" != */* ]]; then
+      find_binary "${explicit}"
+    elif [[ "${explicit}" != /* ]]; then
+      printf '%s\n' "${PWD}/${explicit}"
+    else
+      printf '%s\n' "${explicit}"
+    fi
+  else
+    find_binary "${default_name}"
+  fi
+}
+
+AGY_BIN="$(resolve_optional_binary "${AGY_BIN:-}" agy)"
+LARK_BIN="$(resolve_optional_binary "${LARK_BIN:-}" lark-cli)"
 # An explicit override is authoritative, including when it points to a missing file.
 if [[ -n "${GROK_BIN:-}" ]]; then
   if [[ "${GROK_BIN}" != */* ]]; then
@@ -85,12 +105,16 @@ if [[ -z "${NODE_BIN}" ]]; then
 fi
 
 echo "==> Installing all-in-1-swarm from ${REPO_DIR}"
-echo "    node:   ${NODE_BIN}"
-echo "    codex:  ${CODEX_BIN:-not found (install with: npm i -g @openai/codex)}"
-echo "    claude: ${CLAUDE_BIN:-not found (install with: npm i -g @anthropic-ai/claude-code)}"
-echo "    grok:   ${GROK_BIN:-not found}"
+echo "    node:     ${NODE_BIN}"
+echo "    codex:    ${CODEX_BIN:-not found (install with: npm i -g @openai/codex)}"
+echo "    claude:   ${CLAUDE_BIN:-not found (install with: npm i -g @anthropic-ai/claude-code)}"
+echo "    grok:     ${GROK_BIN:-not found}"
+echo "    lark-cli: ${LARK_BIN:-not found (optional — required for Feishu mobile bridge)}"
 
-mkdir -p "${PLUGINS_DIR}" "${SKILLS_DIR}" "${HOME}/.config"
+mkdir -p "${PLUGINS_DIR}" "${SKILLS_DIR}"
+if [[ ! -d "${HOME}/.config" ]]; then
+  mkdir -m 700 -p "${HOME}/.config"
+fi
 
 # 1. Install codex-bridge plugin
 rm -rf "${PLUGINS_DIR}/codex-bridge"
@@ -153,6 +177,40 @@ exec $(printf '%q %q' "${NODE_BIN}" "${PLUGINS_DIR}/coding-bridge/scripts/coding
 EOF
 chmod 755 "${BIN_DIR}/coding-bridge"
 
+# 3b. Install Feishu mobile IM bridge runtime + ~/.local/bin/all-in-1-swarm-feishu shim
+if [[ -d "${REPO_DIR}/feishu-bridge" ]]; then
+  rm -rf "${FEISHU_BRIDGE_DIR}"
+  mkdir -p "${FEISHU_BRIDGE_DIR}"
+  cp -R "${REPO_DIR}/feishu-bridge/bin" "${FEISHU_BRIDGE_DIR}/bin"
+  cp -R "${REPO_DIR}/feishu-bridge/lib" "${FEISHU_BRIDGE_DIR}/lib"
+  if [[ -f "${REPO_DIR}/setup_feishu.sh" ]]; then
+    cp "${REPO_DIR}/setup_feishu.sh" "${FEISHU_BRIDGE_DIR}/setup_feishu.sh"
+    chmod +x "${FEISHU_BRIDGE_DIR}/setup_feishu.sh"
+  fi
+  if [[ -f "${REPO_DIR}/feishu-bridge.env.example" ]]; then
+    cp "${REPO_DIR}/feishu-bridge.env.example" "${FEISHU_BRIDGE_DIR}/feishu-bridge.env.example"
+  fi
+  chmod +x "${FEISHU_BRIDGE_DIR}/bin/all-in-1-swarm-feishu.mjs"
+
+  cat > "${BIN_DIR}/all-in-1-swarm-feishu" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+# Export detected binary paths as fallbacks so AGY_BIN/LARK_BIN in feishu-bridge.env or caller env still take precedence.
+if [[ -z "\${FEISHU_DEFAULT_AGY_BIN:-}" ]]; then
+  FEISHU_DEFAULT_AGY_BIN=$(printf '%q' "${AGY_BIN:-agy}")
+fi
+if [[ -z "\${FEISHU_DEFAULT_LARK_BIN:-}" ]]; then
+  FEISHU_DEFAULT_LARK_BIN=$(printf '%q' "${LARK_BIN:-lark-cli}")
+fi
+if [[ -z "\${FEISHU_BRIDGE_ENV:-}" ]]; then
+  FEISHU_BRIDGE_ENV=$(printf '%q' "${FEISHU_ENV_FILE}")
+fi
+export FEISHU_DEFAULT_AGY_BIN FEISHU_DEFAULT_LARK_BIN FEISHU_BRIDGE_ENV
+exec $(printf '%q %q' "${NODE_BIN}" "${FEISHU_BRIDGE_DIR}/bin/all-in-1-swarm-feishu.mjs") "\$@"
+EOF
+  chmod 755 "${BIN_DIR}/all-in-1-swarm-feishu"
+fi
+
 # 4. Symlink global /all-in-1-swarm skill (live edits in repo take effect immediately)
 ln -sfn "${REPO_DIR}/skills/all-in-1-swarm" "${SKILLS_DIR}/all-in-1-swarm"
 
@@ -173,6 +231,28 @@ else
   echo "==> Created ${ENV_FILE} (mode 0600). Edit it to add your API keys."
 fi
 
+# 5b. Initialize ~/.config/feishu-bridge.env (never overwrite existing config or follow symlinks)
+if [[ -f "${REPO_DIR}/feishu-bridge.env.example" ]]; then
+  if [[ -L "${FEISHU_ENV_FILE}" ]]; then
+    echo "Error: Expected a regular config file at ${FEISHU_ENV_FILE}, found symlink." >&2
+    exit 1
+  elif [[ -f "${FEISHU_ENV_FILE}" ]]; then
+    chmod 600 "${FEISHU_ENV_FILE}"
+    echo "==> Kept existing ${FEISHU_ENV_FILE} (mode 0600)."
+  elif [[ -e "${FEISHU_ENV_FILE}" ]]; then
+    echo "Error: Expected a regular config file at ${FEISHU_ENV_FILE}." >&2
+    exit 1
+  else
+    (
+      umask 077
+      set -o noclobber
+      cat < "${REPO_DIR}/feishu-bridge.env.example" > "${FEISHU_ENV_FILE}"
+    )
+    chmod 600 "${FEISHU_ENV_FILE}"
+    echo "==> Created ${FEISHU_ENV_FILE} (mode 0600). Edit it to enable Feishu mobile control."
+  fi
+fi
+
 # 6. Validate plugins if Antigravity CLI (agy) is available
 if [[ -n "${AGY_BIN}" ]]; then
   echo "==> Validating installed plugins with agy..."
@@ -186,3 +266,4 @@ echo "  1. Authenticate Codex OAuth (no OPENAI_API_KEY needed):  codex login"
 echo "  2. Optional: sign in to Grok OAuth:                      grok login (or grok login --device-auth)"
 echo "  3. Add API keys for Anthropic-compatible models in:      ${ENV_FILE}"
 echo "  4. Start a new Antigravity chat and run:                 /all-in-1-swarm <your task>"
+echo "  5. Optional Feishu mobile control (1-step guided setup): all-in-1-swarm-feishu setup (or ./setup_feishu.sh)"

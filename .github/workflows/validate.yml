@@ -23,13 +23,21 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Check installer syntax
-        run: bash -n install.sh
+      - name: Check shell script syntax
+        run: |
+          bash -n install.sh
+          bash -n setup_feishu.sh
 
       - name: Check bridge syntax
         run: |
           node --check plugins/codex-bridge/scripts/codex-mcp-server.mjs
           node --check plugins/coding-bridge/scripts/coding-mcp-server.mjs
+          for f in feishu-bridge/bin/*.mjs feishu-bridge/lib/*.mjs feishu-bridge/test/*.test.mjs; do
+            node --check "$f"
+          done
+
+      - name: Run Feishu bridge unit & integration tests
+        run: node --test feishu-bridge/test/*.test.mjs
 
       - name: Validate plugin JSON
         run: |
@@ -240,18 +248,23 @@ jobs:
             test -f "$config_dir/plugins/$bridge/mcp_config.json"
             test -x "$TEMP_HOME/.local/bin/$bridge"
           done
+          test -f "$config_dir/feishu-bridge/bin/all-in-1-swarm-feishu.mjs"
+          test -x "$config_dir/feishu-bridge/setup_feishu.sh"
+          test -x "$TEMP_HOME/.local/bin/all-in-1-swarm-feishu"
+          "$TEMP_HOME/.local/bin/all-in-1-swarm-feishu" --version >/dev/null
           skill="$config_dir/skills/all-in-1-swarm"
           test -L "$skill"
           test -f "$skill/SKILL.md"
           test "$(readlink "$skill")" = "$TEMP_HOME/.local/share/all-in-1-swarm/skills/all-in-1-swarm"
 
-          python3 - "$TEMP_HOME/.config/coding-bridge.env" <<'PY'
+          python3 - "$TEMP_HOME/.config/coding-bridge.env" "$TEMP_HOME/.config/feishu-bridge.env" <<'PY'
           import stat
           import sys
           from pathlib import Path
 
-          mode = stat.S_IMODE(Path(sys.argv[1]).stat().st_mode)
-          assert mode == 0o600, oct(mode)
+          for p in sys.argv[1:]:
+              mode = stat.S_IMODE(Path(p).stat().st_mode)
+              assert mode == 0o600, (p, oct(mode))
           PY
 
       - name: Check demo SVG
@@ -283,3 +296,15 @@ jobs:
               exit "$status"
             fi
           fi
+
+  feishu-bridge-node20:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Run Feishu bridge test suite on Node 20 floor
+        run: node --test feishu-bridge/test/*.test.mjs

@@ -1,0 +1,757 @@
+/**
+ * Atomic 0600 JSON state store + race-free single-instance PID lockfile + message_id dedup.
+ * Zero npm dependencies — Node.js >= 20 built-ins only.
+ */
+
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fsyncSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+
+const STATE_VERSION = 1;
+const MAX_DEDUP_ENTRIES = 10_000;
+const MAX_PICKERS_PER_SCOPE = 5;
+const MAX_KNOWN_PICKER_IDS = 500;
+
+function isPlainObject(v) {
+  return Boolean(v && typeof v === "object" && !Array.isArray(v));
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function ensurePrivateDir(dirPath) {
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dirPath, 0o700);
+  } catch {
+    // Best-effort on filesystems that ignore POSIX chmod.
+  }
+}
+
+function fsyncDirBestEffort(dirPath) {
+  let fd;
+  try {
+    fd = openSync(dirPath, "r");
+    fsyncSync(fd);
+  } catch {
+    // Some platforms/filesystems do not support fsync on directories.
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export function atomicWriteJsonPrivate(filePath, data) {
+  const dir = dirname(filePath);
+  ensurePrivateDir(dir);
+  const tmpPath = join(dir, `.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  const payload = JSON.stringify(data, null, 2) + "\n";
+  let fd;
+  try {
+    fd = openSync(tmpPath, "wx", 0o600);
+    writeFileSync(fd, payload, "utf8");
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(tmpPath, filePath);
+    try {
+      chmodSync(filePath, 0o600);
+    } catch {
+      // ignore
+    }
+    fsyncDirBestEffort(dir);
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+/**
+ * Race-free single-instance lockfile for the bridge state directory.
+ * Writes PID + nonce to a private temp file first, fsyncs, then atomically hard-links
+ * `bridge.lock` via `linkSync` so another process never sees an empty lockfile.
+ */
+export class InstanceLock {
+  constructor(stateDir) {
+    this.stateDir = stateDir;
+    this.lockPath = join(stateDir, "bridge.lock");
+    this.reclaimDir = join(stateDir, ".bridge.lock.reclaim");
+    this.token = `${process.pid}:${randomBytes(8).toString("hex")}`;
+    this.acquired = false;
+  }
+
+  #tryAcquireReclaimMutex() {
+    const ownerPath = join(this.reclaimDir, "owner.json");
+    const writeOwner = () => {
+      const ofd = openSync(ownerPath, "wx", 0o600);
+      try {
+        writeFileSync(ofd, JSON.stringify({ pid: process.pid, token: this.token }) + "\n", "utf8");
+        fsyncSync(ofd);
+      } finally {
+        closeSync(ofd);
+      }
+    };
+
+    try {
+      mkdirSync(this.reclaimDir, 0o700);
+      try {
+        writeOwner();
+      } catch {
+        // best-effort metadata inside exclusively created mutex dir
+      }
+      return true;
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      // Only reclaim mutex if its owner PID is confirmed dead, using atomic renameSync so
+      // two concurrent reclaimers can NEVER delete each other's newly created mutex!
+      try {
+        let ownerInfo = null;
+        try {
+          ownerInfo = JSON.parse(readFileSync(ownerPath, "utf8"));
+        } catch {
+          ownerInfo = null;
+        }
+        if (ownerInfo?.pid && isProcessAlive(ownerInfo.pid)) {
+          return false;
+        }
+        const st = statSync(this.reclaimDir);
+        if (!ownerInfo?.pid && Date.now() - st.mtimeMs < 5_000) {
+          return false;
+        }
+
+        const deadDir = join(
+          this.stateDir,
+          `.bridge.lock.reclaim.dead.${process.pid}.${randomBytes(4).toString("hex")}`
+        );
+        // Atomic rename: only ONE reclaimer succeeds; any concurrent racer gets ENOENT.
+        renameSync(this.reclaimDir, deadDir);
+        try {
+          try {
+            unlinkSync(join(deadDir, "owner.json"));
+          } catch {
+            // ignore
+          }
+          rmdirSync(deadDir);
+        } catch {
+          // ignore cleanup failure on dead dir
+        }
+
+        mkdirSync(this.reclaimDir, 0o700);
+        try {
+          writeOwner();
+        } catch {
+          // ignore
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  #releaseReclaimMutex() {
+    const ownerPath = join(this.reclaimDir, "owner.json");
+    try {
+      const ownerInfo = JSON.parse(readFileSync(ownerPath, "utf8"));
+      if (ownerInfo?.token !== this.token || ownerInfo?.pid !== process.pid) {
+        return;
+      }
+    } catch {
+      return;
+    }
+    try {
+      unlinkSync(ownerPath);
+    } catch {
+      // ignore
+    }
+    try {
+      rmdirSync(this.reclaimDir);
+    } catch {
+      // ignore
+    }
+  }
+
+  acquire() {
+    ensurePrivateDir(this.stateDir);
+    const tmpPath = join(
+      this.stateDir,
+      `.lock.${process.pid}.${randomBytes(6).toString("hex")}`
+    );
+    const payload =
+      JSON.stringify({
+        pid: process.pid,
+        token: this.token,
+        startedAt: new Date().toISOString(),
+      }) + "\n";
+
+    let fd;
+    try {
+      fd = openSync(tmpPath, "wx", 0o600);
+      writeFileSync(fd, payload, "utf8");
+      fsyncSync(fd);
+      closeSync(fd);
+      fd = undefined;
+
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        try {
+          linkSync(tmpPath, this.lockPath);
+          fsyncDirBestEffort(this.stateDir);
+          this.acquired = true;
+          return;
+        } catch (err) {
+          if (err?.code !== "EEXIST") throw err;
+
+          let existing = null;
+          try {
+            existing = JSON.parse(readFileSync(this.lockPath, "utf8"));
+          } catch {
+            existing = null;
+          }
+
+          if (existing?.pid && isProcessAlive(existing.pid)) {
+            throw new Error(
+              `Another all-in-1-swarm-feishu instance is already running (PID ${existing.pid}, lock: ${this.lockPath}).`
+            );
+          }
+
+          // Serialize stale-lock reclamation via atomic mkdir.
+          if (!this.#tryAcquireReclaimMutex()) {
+            continue;
+          }
+          try {
+            let recheck = null;
+            let lockMissing = false;
+            try {
+              recheck = JSON.parse(readFileSync(this.lockPath, "utf8"));
+            } catch (readErr) {
+              if (readErr?.code === "ENOENT") {
+                lockMissing = true;
+              } else {
+                recheck = null;
+              }
+            }
+
+            // If bridge.lock disappeared before we read it, NEVER call unlinkSync (a fast-path
+            // starter could create a fresh live lock in the meantime); just try linkSync directly!
+            if (!lockMissing) {
+              if (recheck?.pid && isProcessAlive(recheck.pid)) {
+                throw new Error(
+                  `Another all-in-1-swarm-feishu instance is already running (PID ${recheck.pid}, lock: ${this.lockPath}).`
+                );
+              }
+              try {
+                unlinkSync(this.lockPath);
+              } catch (unlinkErr) {
+                if (unlinkErr?.code !== "ENOENT") throw unlinkErr;
+              }
+            }
+
+            try {
+              linkSync(tmpPath, this.lockPath);
+              fsyncDirBestEffort(this.stateDir);
+              this.acquired = true;
+              return;
+            } catch (linkErr) {
+              if (linkErr?.code !== "EEXIST") throw linkErr;
+              // Another starter won the fast path; loop to check if it's alive.
+            }
+          } finally {
+            this.#releaseReclaimMutex();
+          }
+        }
+      }
+      throw new Error(`Unable to acquire bridge lock at ${this.lockPath}.`);
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  release() {
+    if (!this.acquired) return;
+    this.acquired = false;
+    try {
+      const parsed = JSON.parse(readFileSync(this.lockPath, "utf8"));
+      if (parsed?.token === this.token && parsed?.pid === process.pid) {
+        unlinkSync(this.lockPath);
+        fsyncDirBestEffort(this.stateDir);
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export class StateStore {
+  constructor(
+    stateDir,
+    {
+      dedupRetentionMs = 48 * 60 * 60 * 1000,
+      now = () => Date.now(),
+      recoverOnLoad = false,
+    } = {}
+  ) {
+    this.stateDir = stateDir;
+    this.statePath = join(stateDir, "state.json");
+    this.dedupRetentionMs = dedupRetentionMs;
+    this.now = now;
+    this.data = this.#load();
+    if (recoverOnLoad) {
+      this.recoverInterrupted();
+    }
+  }
+
+  #emptyState() {
+    return {
+      version: STATE_VERSION,
+      dedup: {},
+      chats: {},
+      scopes: {},
+      sessions: {},
+    };
+  }
+
+  #load() {
+    if (!existsSync(this.statePath)) {
+      return this.#emptyState();
+    }
+    let raw;
+    try {
+      raw = readFileSync(this.statePath, "utf8");
+    } catch (err) {
+      throw new Error(
+        `Failed to read bridge state file ${this.statePath}: ${err.message}. Refusing to overwrite existing state.`
+      );
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(
+        `Corrupt JSON in bridge state file ${this.statePath}: ${err.message}. Back up or remove it manually before restarting.`
+      );
+    }
+    if (!isPlainObject(parsed)) {
+      throw new Error(
+        `Invalid root structure in bridge state file ${this.statePath}. Back up or remove it manually before restarting.`
+      );
+    }
+    for (const key of ["dedup", "chats", "scopes", "sessions"]) {
+      if (parsed[key] !== undefined && !isPlainObject(parsed[key])) {
+        throw new Error(
+          `Corrupt field "${key}" in bridge state file ${this.statePath} (expected object). Back up or remove it manually before restarting.`
+        );
+      }
+    }
+    return {
+      version: STATE_VERSION,
+      dedup: parsed.dedup ? parsed.dedup : {},
+      chats: parsed.chats ? parsed.chats : {},
+      scopes: parsed.scopes ? parsed.scopes : {},
+      sessions: parsed.sessions ? parsed.sessions : {},
+    };
+  }
+
+  /**
+   * Call ONLY after InstanceLock.acquire(). Re-reads state.json from disk first so we
+   * never overwrite state flushed by a previous dying instance, then marks interrupted claims.
+   */
+  reloadAndRecover() {
+    ensurePrivateDir(this.stateDir);
+    this.data = this.#load();
+    this.recoverInterrupted();
+  }
+
+  recoverInterrupted() {
+    ensurePrivateDir(this.stateDir);
+    let dirty = false;
+    for (const entry of Object.values(this.data.dedup)) {
+      if (entry && entry.status === "received") {
+        entry.status = "interrupted";
+        dirty = true;
+      }
+    }
+    for (const session of Object.values(this.data.sessions)) {
+      if (session && session.status === "running") {
+        session.status = "idle";
+        dirty = true;
+      }
+    }
+    if (this.#pruneDedup(this.data)) dirty = true;
+    if (dirty || existsSync(this.statePath)) {
+      atomicWriteJsonPrivate(this.statePath, this.data);
+    }
+  }
+
+  #pruneDedup(state = this.data) {
+    const cutoff = this.now() - this.dedupRetentionMs;
+    let changed = false;
+    for (const [id, meta] of Object.entries(state.dedup)) {
+      if (!meta || typeof meta.ts !== "number" || meta.ts < cutoff) {
+        delete state.dedup[id];
+        changed = true;
+      }
+    }
+    const remaining = Object.entries(state.dedup);
+    if (remaining.length > MAX_DEDUP_ENTRIES) {
+      remaining.sort((a, b) => (a[1]?.ts || 0) - (b[1]?.ts || 0));
+      const dropCount = remaining.length - MAX_DEDUP_ENTRIES;
+      for (let i = 0; i < dropCount; i += 1) {
+        delete state.dedup[remaining[i][0]];
+      }
+      changed = true;
+    }
+    return changed;
+  }
+
+  save() {
+    this.#pruneDedup();
+    atomicWriteJsonPrivate(this.statePath, this.data);
+  }
+
+  /**
+   * Atomically claim a message_id before side effects.
+   */
+  claimMessage(messageId, chatId) {
+    if (!messageId) return false;
+    this.#pruneDedup();
+    if (this.data.dedup[messageId]) {
+      return false;
+    }
+    this.data.dedup[messageId] = {
+      status: "received",
+      ts: this.now(),
+      chatId: chatId || "",
+    };
+    this.save();
+    return true;
+  }
+
+  completeMessage(messageId, status = "done") {
+    if (!messageId || !this.data.dedup[messageId]) return;
+    this.data.dedup[messageId].status = status;
+    this.data.dedup[messageId].completedAt = this.now();
+    this.save();
+  }
+
+  getChatMeta(chatId) {
+    if (!this.data.chats[chatId]) {
+      this.data.chats[chatId] = {
+        threadSupported: true,
+        lastActiveAt: this.now(),
+      };
+    }
+    return this.data.chats[chatId];
+  }
+
+  setChatThreadSupported(chatId, supported) {
+    const meta = this.getChatMeta(chatId);
+    meta.threadSupported = Boolean(supported);
+    meta.lastActiveAt = this.now();
+    this.save();
+  }
+
+  getScope(scopeKey, defaultCwd = "") {
+    if (!this.data.scopes[scopeKey]) {
+      this.data.scopes[scopeKey] = {
+        activeConversationId: "",
+        armedUntil: 0,
+        armedCwd: "",
+        activeCwd: defaultCwd,
+        pickers: {},
+        knownPickerIds: [],
+        knownPickerIdsOverflowed: false,
+        lastPickerMessageId: "",
+      };
+    }
+    if (!Array.isArray(this.data.scopes[scopeKey].knownPickerIds)) {
+      this.data.scopes[scopeKey].knownPickerIds = [];
+    }
+    return this.data.scopes[scopeKey];
+  }
+
+  armScope(scopeKey, { ttlMs, cwd = "", defaultCwd = "" }) {
+    const scope = this.getScope(scopeKey, defaultCwd);
+    scope.armedUntil = this.now() + ttlMs;
+    scope.armedCwd = cwd || scope.activeCwd || defaultCwd;
+    this.save();
+    return scope;
+  }
+
+  isScopeArmed(scopeKey) {
+    const scope = this.data.scopes[scopeKey];
+    if (!scope || !scope.armedUntil) return false;
+    return this.now() <= scope.armedUntil;
+  }
+
+  clearArmed(scopeKey) {
+    const scope = this.data.scopes[scopeKey];
+    if (!scope) return;
+    scope.armedUntil = 0;
+    scope.armedCwd = "";
+    this.save();
+  }
+
+  setScopeActiveSession(scopeKey, conversationId, cwd = "") {
+    const scope = this.getScope(scopeKey, cwd);
+    scope.activeConversationId = conversationId || "";
+    scope.armedUntil = 0;
+    scope.armedCwd = "";
+    if (cwd) scope.activeCwd = cwd;
+    this.save();
+    return scope;
+  }
+
+  /**
+   * Atomically update BOTH scope active session AND session ownership/metadata in a single save().
+   */
+  attachSessionAtomic(scopeKey, conversationId, cwd, sessionPatch = {}) {
+    const scope = this.getScope(scopeKey, cwd);
+    scope.activeConversationId = conversationId || "";
+    scope.armedUntil = 0;
+    scope.armedCwd = "";
+    if (cwd) scope.activeCwd = cwd;
+
+    let session = null;
+    if (conversationId) {
+      const existing = this.data.sessions[conversationId] || {
+        conversationId,
+        title: "",
+        cwd: "",
+        scopeKey: "",
+        ownerScopeKey: "",
+        ownerOpenId: "",
+        ownerChatType: "",
+        createdAt: this.now(),
+        updatedAt: this.now(),
+        status: "idle",
+        dashboardMessageId: "",
+        dashboardCreatedAt: 0,
+        boardWatermark: { dev: 0, ino: 0, offset: 0, lastSeq: 0 },
+        lastSummary: "",
+      };
+      session = {
+        ...existing,
+        ...sessionPatch,
+        conversationId,
+        cwd: cwd || sessionPatch.cwd || existing.cwd || "",
+        scopeKey,
+        ownerScopeKey: existing.ownerScopeKey || sessionPatch.ownerScopeKey || scopeKey,
+        ownerOpenId: existing.ownerOpenId || sessionPatch.ownerOpenId || "",
+        ownerChatType: existing.ownerChatType || sessionPatch.ownerChatType || "",
+        updatedAt: this.now(),
+      };
+      this.data.sessions[conversationId] = session;
+    }
+
+    this.save();
+    return { scope, session };
+  }
+
+  clearScopeActiveSession(scopeKey) {
+    const scope = this.getScope(scopeKey);
+    scope.activeConversationId = "";
+    this.save();
+  }
+
+  setScopeCwd(scopeKey, cwd) {
+    const scope = this.getScope(scopeKey, cwd);
+    scope.activeCwd = cwd;
+    if (this.isScopeArmed(scopeKey)) {
+      scope.armedCwd = cwd;
+    }
+    if (scope.activeConversationId && this.data.sessions[scope.activeConversationId]) {
+      this.data.sessions[scope.activeConversationId].cwd = cwd;
+      this.data.sessions[scope.activeConversationId].updatedAt = this.now();
+    }
+    this.save();
+    return scope;
+  }
+
+  clearLastPicker(scopeKey) {
+    const scope = this.getScope(scopeKey);
+    scope.lastPickerMessageId = "";
+    this.save();
+  }
+
+  savePickerSnapshot(scopeKey, { messageId, nonce, items }) {
+    const scope = this.getScope(scopeKey);
+    const key = messageId || `picker_${nonce}`;
+    scope.pickers = scope.pickers || {};
+    scope.pickers[key] = {
+      nonce,
+      messageId: key,
+      createdAt: this.now(),
+      items: items.map((item) => ({
+        conversationId: item.conversationId,
+        title: item.title || "",
+        cwd: item.cwd || "",
+        isSwarm: Boolean(item.isSwarm),
+        resumable: item.resumable !== false,
+      })),
+    };
+    scope.lastPickerMessageId = key;
+    if (!scope.knownPickerIds.includes(key)) {
+      scope.knownPickerIds.push(key);
+      if (scope.knownPickerIds.length > MAX_KNOWN_PICKER_IDS) {
+        scope.knownPickerIds = scope.knownPickerIds.slice(-MAX_KNOWN_PICKER_IDS);
+        scope.knownPickerIdsOverflowed = true;
+      }
+    }
+
+    const sortedKeys = Object.keys(scope.pickers).sort(
+      (a, b) => (scope.pickers[b]?.createdAt || 0) - (scope.pickers[a]?.createdAt || 0)
+    );
+    for (const staleKey of sortedKeys.slice(MAX_PICKERS_PER_SCOPE)) {
+      delete scope.pickers[staleKey];
+    }
+    this.save();
+  }
+
+  /**
+   * Resolve a `/resume N` snapshot.
+   * - Pass 1 checks ALL `[replyToMessageId, rootId]` against active `scope.pickers`.
+   * - Pass 2 returns `{ evicted: true }` if a replied ID is in `knownPickerIds` (up to 500 tracked)
+   *   OR if `knownPickerIds` overflowed and `replyToMessageId` was explicitly targeted.
+   * - Otherwise falls back to `lastPickerMessageId` (so unrelated replies never false-evict!).
+   */
+  resolvePickerSnapshot(scopeKey, { replyToMessageId = "", rootId = "", ttlMs }) {
+    const scope = this.data.scopes[scopeKey];
+    if (!scope || !scope.pickers) return null;
+    const knownIds = Array.isArray(scope.knownPickerIds) ? scope.knownPickerIds : [];
+
+    const replyKeys = [replyToMessageId, rootId].filter(Boolean);
+    for (const replyKey of replyKeys) {
+      if (scope.pickers[replyKey]) {
+        const snap = scope.pickers[replyKey];
+        if (this.now() - snap.createdAt <= ttlMs) {
+          return { snapshot: snap, matchedByReply: true };
+        }
+        return { snapshot: snap, expired: true, matchedByReply: true };
+      }
+    }
+    for (const replyKey of replyKeys) {
+      if (knownIds.includes(replyKey)) {
+        return { evicted: true, matchedByReply: true };
+      }
+    }
+    if (replyToMessageId && scope.knownPickerIdsOverflowed) {
+      return { evicted: true, matchedByReply: true };
+    }
+
+    // Fallback to newest picker snapshot when not replying to a specific picker card.
+    const latestKey = scope.lastPickerMessageId;
+    if (!latestKey || !scope.pickers[latestKey]) {
+      return null;
+    }
+    const snap = scope.pickers[latestKey];
+    if (this.now() - snap.createdAt <= ttlMs) {
+      return { snapshot: snap, matchedByReply: false };
+    }
+    return { snapshot: snap, expired: true, matchedByReply: false };
+  }
+
+  getSession(conversationId) {
+    if (!conversationId) return null;
+    return this.data.sessions[conversationId] || null;
+  }
+
+  upsertSession(conversationId, patch) {
+    if (!conversationId) return null;
+    const existing = this.data.sessions[conversationId] || {
+      conversationId,
+      title: "",
+      cwd: "",
+      scopeKey: "",
+      ownerScopeKey: "",
+      ownerOpenId: "",
+      ownerChatType: "",
+      createdAt: this.now(),
+      updatedAt: this.now(),
+      status: "idle",
+      dashboardMessageId: "",
+      dashboardCreatedAt: 0,
+      boardWatermark: { dev: 0, ino: 0, offset: 0, lastSeq: 0 },
+      lastSummary: "",
+    };
+    const next = {
+      ...existing,
+      ...patch,
+      conversationId,
+      ownerScopeKey: existing.ownerScopeKey || patch.ownerScopeKey || patch.scopeKey || "",
+      ownerOpenId: existing.ownerOpenId || patch.ownerOpenId || "",
+      ownerChatType: existing.ownerChatType || patch.ownerChatType || "",
+      updatedAt: this.now(),
+    };
+    this.data.sessions[conversationId] = next;
+    this.save();
+    return next;
+  }
+
+  updateBoardWatermark(conversationId, watermark) {
+    if (!conversationId) return;
+    const session = this.getSession(conversationId);
+    if (!session) return;
+    session.boardWatermark = {
+      dev: watermark.dev || 0,
+      ino: watermark.ino || 0,
+      offset: watermark.offset || 0,
+      lastSeq: watermark.lastSeq || 0,
+    };
+    session.updatedAt = this.now();
+    this.save();
+  }
+
+  listTrackedSessions() {
+    return Object.values(this.data.sessions).sort(
+      (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)
+    );
+  }
+}

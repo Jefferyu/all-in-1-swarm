@@ -64,6 +64,7 @@ and seeds `~/.config/coding-bridge.env` at `0600` — never overwriting credenti
 | **Cross-Model Review** | Same model family reviews itself | **True cross-family adversarial `@verifier` fix loops** on real diffs + real test suites |
 | **Specialized Routing** | One model for everything | Web search pinned to **Antigravity native Google Search**; raster image gen prioritized to **Codex `image_gen`** |
 | **Swarm Child-Worker MCP** | MCP blocked inside child workers | **Dual-mode MCP + `~/.local/bin/{codex-bridge,coding-bridge}` CLI shims** sidestep child-worker MCP restrictions transparently |
+| **Mobile IM Control** | Desktop CLI / IDE only | **Built-in Feishu (`lark-cli`) Mobile Bridge** — `/new`, `/resume` picker, iterative follow-ups & real-time color-coded Swarm Board Interactive Cards |
 | **Runtime Footprint** | — | **Zero npm dependencies** — pure Node.js stdlib, single-file ESM bridges |
 
 You keep every native superpower — live Swarm Board, Graph replay, `workspace: "share"` parallel
@@ -243,6 +244,56 @@ Antigravity Native Swarm Coordinator (your main model)
 </details>
 
 <details>
+<summary><strong>📱 Feishu Mobile Control (<code>lark-cli</code> Bridge &amp; Live Worker Board Cards)</strong></summary>
+
+<br>
+
+Submit, iterate on, and monitor `all-in-1-swarm` tasks directly from **Feishu on mobile** via the official local `lark-cli` — zero webhooks, zero public servers, zero npm dependencies.
+
+**One-step guided setup (no manual `.env` editing)**
+
+```bash
+./setup_feishu.sh
+# or anywhere after ./install.sh:
+all-in-1-swarm-feishu setup
+```
+
+The interactive wizard walks you through everything automatically:
+
+1. Checks your Feishu/Lark bot (`lark-cli whoami` / `lark-cli auth status`); if none is configured, launches `lark-cli config init --new` (QR code bot creation) and auto-detects the bot's `open_id`.
+2. If your user identity isn't logged in yet, launches QR-code OAuth (`lark-cli auth login --domain contact,im`).
+3. Automatically fetches your `open_id` via `lark-cli contact +get-user --as user`.
+4. Prompts for your default workspace (`FEISHU_DEFAULT_CWD`), allowed workspace roots, optional group chats, and worker card verbosity, writes `~/.config/feishu-bridge.env` safely at `0600`, runs `all-in-1-swarm-feishu doctor`, and offers to start listening immediately.
+
+```bash
+all-in-1-swarm-feishu doctor   # re-verify config + lark-cli bot readiness
+all-in-1-swarm-feishu start    # listen for Feishu IM events & stream Swarm cards
+```
+
+**Mobile commands** *(supports full-width `／` and Chinese aliases)*
+
+| Command | Chinese Alias | What it does |
+| :--- | :--- | :--- |
+| `/new [--cwd <path>] [task]` | `/新任务` | Start a fresh `/all-in-1-swarm` session (bare `/new` arms the next message for 10 min) |
+| `/resume [N \| id-prefix]` | `/继续` | Show a numbered mobile Session Picker Card (sorted by newest `.db` mtime + Swarm metadata) or switch sessions |
+| `/sessions` | `/会话` | List recent resumable sessions |
+| `/status` | `/状态` | Show active session, queue state, and live Swarm worker roster |
+| `/board [N]` | `/看板` | Show the latest `N` posts from `board.jsonl` |
+| `/stop` | `/停止` | Abort the active turn's process group & clear queue (conversation stays resumable) |
+| `/cancel` | `/取消` | Drop a queued follow-up without stopping the running turn |
+| `/cwd [path]` | `/目录` | Show or change workspace (only within `FEISHU_ALLOWED_WORKSPACES` when configured) |
+| *Plain text* | — | Continue & refine requirements on the active session (queues depth-1 if busy) |
+
+**Live Swarm Cards**
+
+- **Live Dashboard Card** — patched in place (coalesced throttle + hash-skip + 24 KB UTF-8 envelope cap) showing goal, status color, elapsed time, worker roster, and latest board snippet.
+- **Per-Worker Board Cards** — color-coded by provider/role (`codex`, `claude`, `grok`, `glm`, `minimax`, `verifier`, etc.) and threaded under your task message (`FEISHU_STREAM_BRIEFS=compact` streams `[done]`, approvals, `@verifier`, blockers, errors & questions while keeping routine briefs on the dashboard).
+- **Final Completion / Error Card** — coordinator summary, duration, token usage, short session ID, and automatic follow-up markdown message if output overflows the card budget.
+- **Headless approval alerts** — `agy --print` uses policy-based headless approvals and cannot be approved interactively from Antigravity UI mid-turn; if a turn pauses or denies a permission/question (`ask_permission` / `ask_question`), the bridge surfaces an orange `ACTION NEEDED` alert card so you can adjust your approval policy, continue in Antigravity, or send `/stop`.
+
+</details>
+
+<details>
 <summary><strong>Manual Clone Install, Verification &amp; Troubleshooting</strong></summary>
 
 <br>
@@ -318,11 +369,11 @@ Call codex_status and coding_bridge_status(verify_new=true) and summarize all re
 **Uninstall**
 
 ```bash
-rm -rf ~/.gemini/config/plugins/codex-bridge ~/.gemini/config/plugins/coding-bridge
+rm -rf ~/.gemini/config/plugins/codex-bridge ~/.gemini/config/plugins/coding-bridge ~/.gemini/config/feishu-bridge
 rm -f  ~/.gemini/config/skills/all-in-1-swarm
-rm -f  ~/.local/bin/codex-bridge ~/.local/bin/coding-bridge
-# optional: rm -f ~/.config/coding-bridge.env
-# optional: rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge
+rm -f  ~/.local/bin/codex-bridge ~/.local/bin/coding-bridge ~/.local/bin/all-in-1-swarm-feishu
+# optional: rm -f ~/.config/coding-bridge.env ~/.config/feishu-bridge.env
+# optional: rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.gemini/antigravity/plugin_data/feishu-bridge
 ```
 
 </details>
@@ -341,6 +392,11 @@ all-in-1-swarm/
 ├── LICENSE                                          # MIT
 ├── install.sh                                       # Portable macOS/Linux installer
 ├── coding-bridge.env.example                        # Built-in + custom <PREFIX>_* template
+├── feishu-bridge.env.example                        # Feishu mobile IM bridge config template
+├── feishu-bridge/                                   # Zero-dep Feishu (lark-cli) mobile IM bridge
+│   ├── bin/all-in-1-swarm-feishu.mjs                # CLI entrypoint (start / status / doctor)
+│   ├── lib/                                         # Config, commands, state, agy, watcher, cards, lark, bridge
+│   └── test/                                        # node --test unit & mock E2E test suite
 ├── assets/
 │   ├── demo-swarm.svg                               # Split-screen animated demo
 │   ├── banner.png                                   # Q-style swarm banner

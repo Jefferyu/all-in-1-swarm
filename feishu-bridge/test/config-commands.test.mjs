@@ -1,0 +1,257 @@
+import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import {
+  buildFreshSessionPrompt,
+  buildScopeKey,
+  hasStructuredBotMention,
+  parseCommand,
+  stripMentions,
+} from "../lib/commands.mjs";
+import {
+  loadConfig,
+  parseEnvContent,
+  resolveAllowedWorkspace,
+  revalidateWorkspaceForSpawn,
+} from "../lib/config.mjs";
+
+test("parseEnvContent handles quotes, exports, and inline comments", () => {
+  const parsed = parseEnvContent(`
+    # comment
+    export FEISHU_ALLOWED_OPEN_IDS="ou_alice123,ou_bob456"
+    FEISHU_BUSY_POLICY=queue # inline comment
+    FEISHU_BOT_PROFILE='prod'
+  `);
+  assert.equal(parsed.FEISHU_ALLOWED_OPEN_IDS, "ou_alice123,ou_bob456");
+  assert.equal(parsed.FEISHU_BUSY_POLICY, "queue");
+  assert.equal(parsed.FEISHU_BOT_PROFILE, "prod");
+});
+
+test("loadConfig enforces fail-closed allowlists, group bot open_id, env perms, and binary precedence", () => {
+  const dir = mkdtempSync(join(tmpdir(), "feishu-cfg-"));
+  try {
+    const empty = loadConfig({ env: {}, cwd: dir, homeDir: dir, requireAllowlist: true });
+    assert.ok(empty.errors.some((e) => e.includes("FEISHU_ALLOWED_OPEN_IDS")));
+
+    const allowAll = loadConfig({
+      env: { FEISHU_ALLOW_ALL: "true", FEISHU_ALLOWED_OPEN_IDS: "ou_valid1234" },
+      cwd: dir,
+      homeDir: dir,
+    });
+    assert.ok(allowAll.errors.some((e) => e.includes("FEISHU_ALLOW_ALL")));
+
+    const groupMissingBotId = loadConfig({
+      env: {
+        FEISHU_ALLOWED_OPEN_IDS: "ou_valid1234",
+        FEISHU_ALLOWED_CHAT_IDS: "oc_group1234",
+        FEISHU_ALLOW_GROUPS: "true",
+      },
+      cwd: dir,
+      homeDir: dir,
+    });
+    assert.ok(groupMissingBotId.errors.some((e) => e.includes("FEISHU_BOT_OPEN_ID")));
+
+    // Permissive env file (0644) must fail closed on start
+    const envPath = join(dir, "feishu-bridge.env");
+    writeFileSync(envPath, "FEISHU_ALLOWED_OPEN_IDS=ou_valid1234\nAGY_BIN=/custom/agy\n");
+    chmodSync(envPath, 0o644);
+    const permFail = loadConfig({ env: {}, envFile: envPath, cwd: dir, homeDir: dir });
+    assert.ok(permFail.errors.some((e) => e.includes("chmod 600")));
+
+    // Once chmod 600, env file AGY_BIN overrides shim FEISHU_DEFAULT_AGY_BIN
+    chmodSync(envPath, 0o600);
+    const valid = loadConfig({
+      env: {
+        FEISHU_DEFAULT_AGY_BIN: "/shim/agy",
+        FEISHU_DEFAULT_LARK_BIN: "/shim/lark-cli",
+        FEISHU_ALLOWED_CHAT_IDS: "oc_group1234",
+        FEISHU_BOT_OPEN_ID: "ou_bot9999",
+        FEISHU_ALLOW_GROUPS: "true",
+      },
+      envFile: envPath,
+      cwd: dir,
+      homeDir: dir,
+    });
+    assert.deepEqual(valid.errors, []);
+    assert.equal(valid.agyBin, "/custom/agy");
+    assert.equal(valid.larkBin, "/shim/lark-cli");
+    assert.equal(valid.agyHome, join(dir, ".gemini", "antigravity-cli"));
+    assert.equal(valid.agyDangerouslySkipPermissions, false);
+    assert.equal(valid.agyMode, "");
+    assert.equal(valid.agyPrintTimeout, "900s");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("workspace containment blocks symlink escapes and disables remote switching when unset", () => {
+  const root = mkdtempSync(join(tmpdir(), "feishu-ws-"));
+  const allowed = join(root, "allowed");
+  const inside = join(allowed, "project-a");
+  const outside = join(root, "outside");
+  mkdirSync(inside, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  const escapeLink = join(allowed, "escape-link");
+  symlinkSync(outside, escapeLink);
+
+  try {
+    const disabled = resolveAllowedWorkspace(inside, {
+      allowedWorkspaces: [],
+      defaultCwd: allowed,
+      homeDir: root,
+    });
+    assert.equal(disabled.ok, false);
+
+    const ok = resolveAllowedWorkspace(inside, {
+      allowedWorkspaces: [allowed],
+      defaultCwd: allowed,
+      homeDir: root,
+    });
+    assert.equal(ok.ok, true);
+
+    const escaped = resolveAllowedWorkspace(escapeLink, {
+      allowedWorkspaces: [allowed],
+      defaultCwd: allowed,
+      homeDir: root,
+    });
+    assert.equal(escaped.ok, false);
+
+    const cfg = loadConfig({
+      env: {
+        FEISHU_ALLOWED_OPEN_IDS: "ou_valid1234",
+        FEISHU_DEFAULT_CWD: inside,
+      },
+      cwd: inside,
+      homeDir: root,
+    });
+    assert.equal(revalidateWorkspaceForSpawn(inside, cfg).ok, true);
+    assert.equal(revalidateWorkspaceForSpawn(outside, cfg).ok, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("command parser handles CJK bot mentions, full-width slashes, Chinese aliases, and --cwd", () => {
+  const cjkStripped = stripMentions("@蜂群机器人 /stop", [
+    { id: "ou_bot123", key: "@_user_1", name: "蜂群机器人" },
+  ]);
+  assert.equal(cjkStripped, "/stop");
+  assert.equal(parseCommand(cjkStripped).type, "stop");
+
+  // GLM #67 & Codex #65 CJK punctuation, CJK-adjacent mentions, @_user_1 vs @_user_10, Bot vs Bot 2
+  assert.equal(
+    parseCommand(stripMentions("@飞书助手，/stop", [{ id: "ou_b", name: "飞书助手" }])).type,
+    "stop"
+  );
+  assert.equal(
+    parseCommand(stripMentions("@飞书助手：/stop", [{ id: "ou_b", name: "飞书助手" }])).type,
+    "stop"
+  );
+  assert.equal(
+    parseCommand(stripMentions("@飞书助手）／停止", [{ id: "ou_b", name: "飞书助手" }])).type,
+    "stop"
+  );
+  assert.equal(
+    stripMentions("@蜂群机器人。开始", [{ id: "ou_b", name: "蜂群机器人" }]),
+    "。开始"
+  );
+  assert.equal(stripMentions("@Bot ?", [{ id: "ou_b", name: "Bot" }]), "?");
+  assert.equal(stripMentions("@Bot ！急", [{ id: "ou_b", name: "Bot" }]), "！急");
+  assert.equal(
+    stripMentions("你好@蜂群机器人", [{ id: "ou_b", name: "蜂群机器人" }]),
+    "你好"
+  );
+  assert.equal(
+    stripMentions("@_user_10 @_user_1 /status", [
+      { id: "ou_a", key: "@_user_1", name: "Bot" },
+      { id: "ou_b", key: "@_user_10", name: "Bot 2" },
+    ]),
+    "/status"
+  );
+  assert.equal(
+    stripMentions("@Bot 2 /board", [
+      { id: "ou_a", name: "Bot" },
+      { id: "ou_b", name: "Bot 2" },
+    ]),
+    "/board"
+  );
+  assert.equal(stripMentions("@_user_1你好", []), "你好");
+
+  const stripped = stripMentions("@_user_1  ／新任务 --cwd \"/tmp/my repo\" Build auth", [
+    { id: "ou_bot123", key: "@_user_1", name: "SwarmBot" },
+  ]);
+  assert.equal(stripped, '／新任务 --cwd "/tmp/my repo" Build auth');
+
+  const parsedNew = parseCommand(stripped);
+  assert.equal(parsedNew.type, "new");
+  assert.equal(parsedNew.cwd, "/tmp/my repo");
+  assert.equal(parsedNew.task, "Build auth");
+  assert.equal(parsedNew.cwdError, "");
+
+  assert.ok(parseCommand("/new --cwd=").cwdError.includes("Missing path"));
+  assert.ok(parseCommand("/new --cwd").cwdError.includes("Missing path"));
+
+  assert.equal(parseCommand("／继续 2").type, "resume");
+  assert.equal(parseCommand("／继续 2").target, "2");
+  assert.equal(parseCommand("/停止").type, "stop");
+  assert.equal(parseCommand("/取消").type, "cancel");
+  assert.equal(parseCommand("/看板 12").limit, 12);
+  assert.equal(parseCommand("/状态").type, "status");
+  assert.equal(parseCommand("/会话").type, "sessions");
+  assert.equal(parseCommand("/帮助").type, "help");
+
+  const swarmDirect = parseCommand("/all-in-1-swarm Fix tests");
+  assert.equal(swarmDirect.type, "message");
+  assert.equal(swarmDirect.explicitSwarm, true);
+
+  assert.equal(
+    buildFreshSessionPrompt("Add tests", { autoSwarmPrefix: true }),
+    "/all-in-1-swarm Add tests"
+  );
+  assert.equal(
+    buildFreshSessionPrompt("/all-in-1-swarm Add tests", { autoSwarmPrefix: true }),
+    "/all-in-1-swarm Add tests"
+  );
+  assert.equal(
+    buildFreshSessionPrompt("Add tests", { autoSwarmPrefix: false }),
+    "Add tests"
+  );
+});
+
+test("hasStructuredBotMention fails closed without botOpenId and rejects colleague mentions", () => {
+  const evt = {
+    content: "@_user_1 /stop",
+    mentions: [{ id: "ou_bot1234", key: "@_user_1", name: "Bot" }],
+  };
+  assert.equal(hasStructuredBotMention(evt, "ou_bot1234"), true);
+  assert.equal(hasStructuredBotMention(evt, "ou_other999"), false);
+  assert.equal(hasStructuredBotMention(evt, ""), false);
+  assert.equal(hasStructuredBotMention({ content: "/stop", mentions: [] }, "ou_bot1234"), false);
+
+  const dmKey = buildScopeKey({
+    botProfile: "default",
+    chatId: "oc_dm1",
+    chatType: "p2p",
+    senderId: "ou_user1",
+    threadId: "omt_1",
+  });
+  const groupKeyA = buildScopeKey({
+    botProfile: "default",
+    chatId: "oc_grp1",
+    chatType: "group",
+    senderId: "ou_user1",
+    threadId: "omt_a",
+  });
+  const groupKeyB = buildScopeKey({
+    botProfile: "default",
+    chatId: "oc_grp1",
+    chatType: "group",
+    senderId: "ou_user1",
+    threadId: "omt_b",
+  });
+  assert.equal(dmKey, "default:oc_dm1:ou_user1");
+  assert.notEqual(groupKeyA, groupKeyB);
+});

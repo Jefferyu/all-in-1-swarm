@@ -62,6 +62,7 @@ curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/i
 | **跨模型评审** | 同一模型家族自我评审 | **真正跨家族的对抗式 `@verifier` 修复闭环**，基于真实 diff 与真实测试 |
 | **专业化路由** | 一个模型包打天下 | 网页搜索固定走 **Antigravity 原生 Google 搜索**；位图生成优先走 **Codex `image_gen`** |
 | **子工蜂 MCP 兼容** | 子工蜂内 MCP 被禁用 | **双模式 MCP + `~/.local/bin/{codex-bridge,coding-bridge}` CLI 垫片**，透明绕开子工蜂 MCP 限制 |
+| **移动端 IM 控制** | 仅桌面 CLI / IDE | **内置飞书（`lark-cli`）移动端桥接** —— `/new`、`/resume` 会话选择器、自然对话续聊与实时分色工蜂看板卡片 |
 | **运行时体积** | — | **零 npm 依赖** —— 纯 Node.js 标准库，单文件 ESM 桥接 |
 
 原生能力一个不少：实时 Swarm 看板、Graph 回放、`workspace: "share"` 并行隔离、`@monitor` 卡死恢复、
@@ -269,6 +270,56 @@ CLI，`claude-oauth` 直接使用官方 `claude login` 会话，`grok-oauth` 直
 </details>
 
 <details>
+<summary><strong>📱 飞书移动端控制（<code>lark-cli</code> 桥接与实时工蜂看板卡片）</strong></summary>
+
+<br>
+
+直接通过本地官方 `lark-cli` 在**手机飞书**里提交、迭代并实时监控 `all-in-1-swarm` 任务 —— 无需 Webhook、无需公网服务器、零 npm 依赖。
+
+**一步交互式向导配置（无需手动编辑 `.env`）**
+
+```bash
+./setup_feishu.sh
+# 或执行 ./install.sh 后在任意目录运行：
+all-in-1-swarm-feishu setup
+```
+
+向导会自动完成全部引导与写入：
+
+1. 检查本地飞书机器人状态（`lark-cli whoami` / `lark-cli auth status`），若尚未创建则自动引导扫码建机器人（`lark-cli config init --new`），并自动获取机器人 `open_id`。
+2. 若当前未登录个人用户身份（如 `whoami` 显示 `bot`），自动拉起扫码登录（`lark-cli auth login --domain contact,im`）。
+3. 自动执行 `lark-cli contact +get-user --as user` 获取你的 `open_id` 填入白名单。
+4. 交互式提问确认默认工作目录（`FEISHU_DEFAULT_CWD`）、允许远程切换的工作区根目录、是否开启群聊与工蜂卡片推送粒度，以 `0600` 权限安全写入 `~/.config/feishu-bridge.env`，自动执行 `all-in-1-swarm-feishu doctor` 体检并可直接启动监听。
+
+```bash
+all-in-1-swarm-feishu doctor   # 随时复查配置与 lark-cli 就绪状态
+all-in-1-swarm-feishu start    # 实时监听飞书消息并推送 Swarm 卡片
+```
+
+**移动端指令** *（兼容全角 `／` 与中文别名）*
+
+| 指令 | 中文别名 | 说明 |
+| :--- | :--- | :--- |
+| `/new [--cwd <path>] [任务]` | `/新任务` | 开启新的 `/all-in-1-swarm` 会话（单独发 `/new` 进入 10 分钟待命态，下一条消息自动启动） |
+| `/resume [序号 \| ID前缀]` | `/继续` | 发送编号会话选择卡片（按 `.db` 修改时间倒序 + Swarm 元数据），或切换到指定会话 |
+| `/sessions` | `/会话` | 查看最近可恢复会话列表 |
+| `/status` | `/状态` | 查看当前会话、排队状态与工蜂花名册 |
+| `/board [N]` | `/看板` | 查看最近 `N` 条 `board.jsonl` 工蜂看板消息 |
+| `/stop` | `/停止` | 终止当前回合进程组并清空队列（会话仍可继续恢复） |
+| `/cancel` | `/取消` | 仅取消排队中的下一条消息，不中断当前运行 |
+| `/cwd [path]` | `/目录` | 查看或切换工作目录（仅在配置 `FEISHU_ALLOWED_WORKSPACES` 后允许） |
+| *直接发纯文本* | — | 在当前选中会话中持续补充 / 优化需求（忙碌时默认排队 1 条） |
+
+**实时工蜂卡片体验**
+
+- **实时总览看板卡片**：原地 Patch 刷新（节流合并 + 哈希去重 + 24 KB UTF-8 体积保护），展示目标、状态色、耗时、工蜂花名册与最新看板摘要。
+- **分工蜂看板消息卡片**：按模型/角色分色（`codex`、`claude`、`grok`、`glm`、`minimax`、`verifier` 等），以话题回复归档在任务消息下（默认 `FEISHU_STREAM_BRIEFS=compact` 推送 `[done]`、审批、`@verifier`、阻塞、报错与提问，减少刷屏）。
+- **完成 / 报错汇总卡片**：展示协调者结论、耗时、Token 用量与会话短 ID；正文超卡片上限时自动补发一条 Markdown 消息。
+- **无头审批提醒**：`agy --print` 采用基于策略的无头审批，无法在回合中途从 Antigravity UI 交互式放行；若触发权限拒绝或交互提问（`ask_permission` / `ask_question`），桥接会推送橙色 `ACTION NEEDED` 提醒卡片，方便你调整审批策略、在 Antigravity 中继续或发送 `/stop`。
+
+</details>
+
+<details>
 <summary><strong>手动克隆安装、验证与故障排查</strong></summary>
 
 <br>
@@ -350,11 +401,11 @@ printf '%s\n%s\n%s\n' \
 **卸载**
 
 ```bash
-rm -rf ~/.gemini/config/plugins/codex-bridge ~/.gemini/config/plugins/coding-bridge
+rm -rf ~/.gemini/config/plugins/codex-bridge ~/.gemini/config/plugins/coding-bridge ~/.gemini/config/feishu-bridge
 rm -f  ~/.gemini/config/skills/all-in-1-swarm
-rm -f  ~/.local/bin/codex-bridge ~/.local/bin/coding-bridge
-# 可选：rm -f ~/.config/coding-bridge.env
-# 可选：rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge
+rm -f  ~/.local/bin/codex-bridge ~/.local/bin/coding-bridge ~/.local/bin/all-in-1-swarm-feishu
+# 可选：rm -f ~/.config/coding-bridge.env ~/.config/feishu-bridge.env
+# 可选：rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.gemini/antigravity/plugin_data/feishu-bridge
 ```
 
 </details>
@@ -373,6 +424,11 @@ all-in-1-swarm/
 ├── LICENSE                                          # MIT
 ├── install.sh                                       # macOS / Linux 通用安装脚本
 ├── coding-bridge.env.example                        # 内置 + 自定义 <PREFIX>_* 模板
+├── feishu-bridge.env.example                        # 飞书移动端桥接配置模板
+├── feishu-bridge/                                   # 零依赖飞书（lark-cli）移动端 IM 桥接
+│   ├── bin/all-in-1-swarm-feishu.mjs                # CLI 入口（start / status / doctor）
+│   ├── lib/                                         # 配置、指令、状态、agy、看板监听、卡片、lark 与编排
+│   └── test/                                        # node --test 单元与端到端测试套件
 ├── assets/
 │   ├── demo-swarm.svg                               # 分屏动态演示
 │   ├── banner.png                                   # Q 版蜂群横幅
