@@ -785,19 +785,37 @@ function resolveCursorBin() {
   return findExecutableInDirs(["cursor-agent", "agent"], dirs);
 }
 
+function deleteEnvKeys(env, keys) {
+  if (process.platform !== "win32") {
+    for (const key of keys) delete env[key];
+    return;
+  }
+  const targets = new Set(keys.map((k) => k.toLowerCase()));
+  for (const key of Object.keys(env)) {
+    if (targets.has(key.toLowerCase())) delete env[key];
+  }
+}
+
+function mergeEnvWithPath(baseEnv, pathValue, extra = {}) {
+  const env = { ...baseEnv };
+  if (process.platform === "win32") {
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === "path") delete env[key];
+    }
+  }
+  env.PATH = pathValue;
+  return { ...env, ...extra };
+}
+
 function buildGrokEnv() {
-  const env = { ...process.env, PATH: buildBasePathEnv(), NO_COLOR: "1" };
-  delete env.XAI_API_KEY;
-  delete env.GROK_API_KEY;
-  delete env.XAI_BASE_URL;
-  delete env.GROK_BASE_URL;
+  const env = mergeEnvWithPath(process.env, buildBasePathEnv(), { NO_COLOR: "1" });
+  deleteEnvKeys(env, ["XAI_API_KEY", "GROK_API_KEY", "XAI_BASE_URL", "GROK_BASE_URL"]);
   return env;
 }
 
 function buildCursorEnv() {
-  const env = { ...process.env, PATH: buildBasePathEnv(), NO_COLOR: "1" };
-  delete env.CURSOR_API_KEY;
-  delete env.GROK_BUILD_API_KEY;
+  const env = mergeEnvWithPath(process.env, buildBasePathEnv(), { NO_COLOR: "1" });
+  deleteEnvKeys(env, ["CURSOR_API_KEY", "GROK_BUILD_API_KEY"]);
   return env;
 }
 
@@ -916,6 +934,7 @@ function buildBasePathEnv() {
           join(homedir(), ".local", "bin"),
           join(homedir(), ".cursor", "bin"),
           join(homedir(), ".grok", "bin"),
+          ...(process.env.APPDATA ? [join(process.env.APPDATA, "npm")] : []),
           ...(process.env.LOCALAPPDATA
             ? [
                 join(process.env.LOCALAPPDATA, "cursor-agent"),
@@ -934,37 +953,46 @@ function buildBasePathEnv() {
           "/bin",
         ];
   const currentPath = process.env.PATH || process.env.Path || "";
-  const parts = currentPath ? currentPath.split(delimiter) : [];
+  const parts = currentPath ? currentPath.split(delimiter).filter(Boolean) : [];
+  const seen = new Set(
+    process.platform === "win32" ? parts.map((p) => p.toLowerCase()) : parts
+  );
   for (const p of extraPaths) {
-    if (p && !parts.includes(p)) parts.push(p);
+    const key = process.platform === "win32" ? p.toLowerCase() : p;
+    if (p && !seen.has(key)) {
+      seen.add(key);
+      parts.push(p);
+    }
   }
   return parts.join(delimiter);
 }
 
 function buildProviderEnv({ authMode, baseUrl, apiKey, model }) {
-  const env = {
-    ...process.env,
-    PATH: buildBasePathEnv(),
+  const env = mergeEnvWithPath(process.env, buildBasePathEnv(), {
     NO_COLOR: "1",
     API_TIMEOUT_MS: "600000",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-  };
+  });
 
-  delete env.CLAUDE_CODE_USE_BEDROCK;
-  delete env.CLAUDE_CODE_USE_VERTEX;
-  delete env.CLAUDE_CODE_USE_FOUNDRY;
+  deleteEnvKeys(env, [
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+  ]);
 
   if (authMode === "oauth") {
     // Native `claude login` OAuth: clear any API key / custom base URL overrides
     // so Claude Code authenticates directly against first-party Anthropic OAuth.
-    delete env.ANTHROPIC_BASE_URL;
-    delete env.ANTHROPIC_API_KEY;
-    delete env.ANTHROPIC_AUTH_TOKEN;
-    delete env.ANTHROPIC_MODEL;
-    delete env.ANTHROPIC_DEFAULT_HAIKU_MODEL;
-    delete env.ANTHROPIC_DEFAULT_SONNET_MODEL;
-    delete env.ANTHROPIC_DEFAULT_OPUS_MODEL;
-    delete env.CLAUDE_CODE_SUBAGENT_MODEL;
+    deleteEnvKeys(env, [
+      "ANTHROPIC_BASE_URL",
+      "ANTHROPIC_API_KEY",
+      "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_MODEL",
+      "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+      "ANTHROPIC_DEFAULT_SONNET_MODEL",
+      "ANTHROPIC_DEFAULT_OPUS_MODEL",
+      "CLAUDE_CODE_SUBAGENT_MODEL",
+    ]);
     return env;
   }
 
@@ -974,7 +1002,7 @@ function buildProviderEnv({ authMode, baseUrl, apiKey, model }) {
   env.ANTHROPIC_DEFAULT_SONNET_MODEL = model;
   env.ANTHROPIC_DEFAULT_OPUS_MODEL = model;
   env.CLAUDE_CODE_SUBAGENT_MODEL = model;
-  delete env.CLAUDE_CODE_OAUTH_TOKEN;
+  deleteEnvKeys(env, ["CLAUDE_CODE_OAUTH_TOKEN"]);
 
   if (authMode === "bearer") {
     // OpenRouter & Bearer-token Anthropic gateways:
@@ -984,7 +1012,7 @@ function buildProviderEnv({ authMode, baseUrl, apiKey, model }) {
   } else {
     // Standard Anthropic API / third-party x-api-key endpoints under `claude --bare`:
     env.ANTHROPIC_API_KEY = apiKey;
-    delete env.ANTHROPIC_AUTH_TOKEN;
+    deleteEnvKeys(env, ["ANTHROPIC_AUTH_TOKEN"]);
   }
 
   return env;
@@ -1048,15 +1076,62 @@ function truncateText(str, maxChars = MAX_MESSAGE_CHARS) {
   return `${str.slice(0, half)}\n\n...[truncated ${str.length - maxChars} chars]...\n\n${str.slice(-half)}`;
 }
 
+function quoteWindowsCmdArg(arg) {
+  const s = String(arg);
+  if (/[\r\n\0]/.test(s)) {
+    throw new Error("Windows .cmd/.bat invocation cannot pass newline or NUL characters in CLI arguments.");
+  }
+  const escaped = s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1");
+  return `"${escaped}"`;
+}
+
+function terminateChildProcess(child, force = false) {
+  if (process.platform === "win32" && child.pid) {
+    try {
+      const killer = spawn(
+        "taskkill",
+        ["/PID", String(child.pid), "/T", ...(force ? ["/F"] : [])],
+        { stdio: "ignore", windowsHide: true }
+      );
+      killer.unref();
+    } catch {}
+    return;
+  }
+  try {
+    child.kill(force ? "SIGKILL" : "SIGTERM");
+  } catch {}
+}
+
 function runProcess(bin, args, { cwd, env, stdinText, timeoutSec }) {
   return new Promise((resolve) => {
-    const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
-    const child = spawn(bin, args, {
+    const isWinBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+    let spawnBin = bin;
+    let spawnArgs = args;
+    const spawnOpts = {
       cwd,
-      env: env || { ...process.env, PATH: buildBasePathEnv(), NO_COLOR: "1" },
+      env: env || mergeEnvWithPath(process.env, buildBasePathEnv(), { NO_COLOR: "1" }),
       stdio: ["pipe", "pipe", "pipe"],
-      ...(useShell ? { shell: true } : {}),
-    });
+      ...(process.platform === "win32" ? { windowsHide: true } : {}),
+    };
+
+    if (isWinBatch) {
+      try {
+        const cmdLine = `"${[quoteWindowsCmdArg(bin), ...args.map(quoteWindowsCmdArg)].join(" ")}"`;
+        spawnBin = process.env.ComSpec || "cmd.exe";
+        spawnArgs = ["/d", "/s", "/c", cmdLine];
+        spawnOpts.windowsVerbatimArguments = true;
+      } catch (err) {
+        resolve({
+          exitCode: -1,
+          stdout: "",
+          stderr: `Process spawn error: ${err.message}`,
+          timedOut: false,
+        });
+        return;
+      }
+    }
+
+    const child = spawn(spawnBin, spawnArgs, spawnOpts);
 
     let stdout = "";
     let stderr = "";
@@ -1064,12 +1139,10 @@ function runProcess(bin, args, { cwd, env, stdinText, timeoutSec }) {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGTERM");
+      terminateChildProcess(child, false);
       setTimeout(() => {
         if (!child.killed) {
-          try {
-            child.kill("SIGKILL");
-          } catch {}
+          terminateChildProcess(child, true);
         }
       }, 5000).unref();
     }, timeoutSec * 1000);
@@ -2122,6 +2195,42 @@ async function handleRequest(msg) {
   }
 }
 
+async function readOptionalStdin(firstByteTimeoutMs = 250) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let gotData = false;
+    let settled = false;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.off("data", onData);
+      process.stdin.off("end", onEnd);
+      process.stdin.off("error", onEnd);
+      if (!gotData) process.stdin.pause();
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    };
+
+    const onData = (chunk) => {
+      gotData = true;
+      clearTimeout(timer);
+      chunks.push(chunk);
+    };
+
+    const onEnd = () => finish();
+
+    const timer = setTimeout(() => {
+      if (!gotData) finish();
+    }, firstByteTimeoutMs);
+
+    process.stdin.on("data", onData);
+    process.stdin.on("end", onEnd);
+    process.stdin.on("error", onEnd);
+    process.stdin.resume();
+  });
+}
+
 async function runCliMode(cliArgs) {
   const toolName = cliArgs[0];
   if (!toolName || toolName === "--help" || toolName === "-h") {
@@ -2137,16 +2246,21 @@ async function runCliMode(cliArgs) {
   let rawJson = "";
   const argsIdx = cliArgs.indexOf("--args");
   const fileIdx = cliArgs.indexOf("--args-file");
+  const isOptionalArgsTool = toolName === "coding_bridge_status" || toolName === "status";
   if (argsIdx !== -1 && cliArgs[argsIdx + 1] !== undefined) {
     rawJson = cliArgs[argsIdx + 1];
   } else if (fileIdx !== -1 && cliArgs[fileIdx + 1]) {
     rawJson = readFileSync(cliArgs[fileIdx + 1], "utf8");
   } else if (!process.stdin.isTTY) {
-    const chunks = [];
-    for await (const chunk of process.stdin) {
-      chunks.push(chunk);
+    if (isOptionalArgsTool) {
+      rawJson = await readOptionalStdin(250);
+    } else {
+      const chunks = [];
+      for await (const chunk of process.stdin) {
+        chunks.push(chunk);
+      }
+      rawJson = Buffer.concat(chunks).toString("utf8");
     }
-    rawJson = Buffer.concat(chunks).toString("utf8");
   }
 
   let parsedArgs = {};

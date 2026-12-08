@@ -16,6 +16,8 @@ Thanks for your interest in improving `all-in-1-swarm`!
 
 ## Validation Checklist Before Opening a PR
 
+**macOS / Linux:**
+
 ```bash
 ./install.sh
 agy plugin validate --strict ~/.gemini/config/plugins/codex-bridge
@@ -23,6 +25,16 @@ agy plugin validate --strict ~/.gemini/config/plugins/coding-bridge
 ~/.local/bin/codex-bridge status
 ~/.local/bin/coding-bridge status --args '{"verify_new":false}'
 node --test feishu-bridge/test/*.test.mjs
+```
+
+**Windows (PowerShell):**
+
+```powershell
+.\install.ps1
+agy plugin validate --strict "$env:USERPROFILE\.gemini\config\plugins\codex-bridge"
+agy plugin validate --strict "$env:USERPROFILE\.gemini\config\plugins\coding-bridge"
+& "$env:USERPROFILE\.local\bin\codex-bridge.cmd" status
+'{"verify_new":false}' | & "$env:USERPROFILE\.local\bin\coding-bridge.cmd" status
 ```
 
 ## Security & Responsible Use

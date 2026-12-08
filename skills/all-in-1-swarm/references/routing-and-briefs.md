@@ -24,7 +24,13 @@ Use these templates when calling `swarm(action="add", ...)` so every external-ba
 
 ## 2. Copy-Ready Worker Brief Templates (Dual-Mode CLI — Zero MCP Permission Errors)
 
-> **Important:** Native Swarm workers (`swarm(action="add")`) invoke `~/.local/bin/codex-bridge` and `~/.local/bin/coding-bridge` via `run_command` (with `<<'EOF'` JSON stdin heredoc and `NotificationTimeoutSeconds: 540`) rather than `call_mcp_tool`. This runs the exact same engine at full native parallelism with zero MCP permission errors.
+> **Important:** Native Swarm workers (`swarm(action="add")`) invoke `~/.local/bin/codex-bridge` and `~/.local/bin/coding-bridge` via `run_command` (with `<<'EOF'` JSON stdin heredoc on macOS/Linux and `NotificationTimeoutSeconds: 540`) rather than `call_mcp_tool`. On **Windows PowerShell**, invoke the `.cmd` shims with a single-quoted here-string piped to stdin (avoiding PowerShell 5.1 quote-stripping on `--args`):
+> ```powershell
+> @'
+> {"provider":"cursor-oauth","cwd":"<ABS_CWD>","mode":"edit","prompt":"<task spec>"}
+> '@ | & "$env:USERPROFILE\.local\bin\coding-bridge.cmd" run
+> ```
+> This runs the exact same engine at full native parallelism with zero MCP permission errors.
 
 ### A. `codex-worker` (Coding / Debugging)
 ```text

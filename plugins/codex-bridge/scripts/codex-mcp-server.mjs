@@ -5,7 +5,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -19,12 +19,46 @@ const DEFAULT_TIMEOUT_SEC = 540;
 const MAX_TIMEOUT_SEC = 590;
 const MAX_MESSAGE_CHARS = 32000;
 
-function buildEnv() {
+function isExecutableFile(candidate) {
+  try {
+    accessSync(candidate, process.platform === "win32" ? constants.F_OK : constants.X_OK);
+    return !statSync(candidate).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function candidateBinNames(baseName) {
+  if (process.platform !== "win32" || /\.(cmd|exe|bat)$/i.test(baseName)) {
+    return [baseName];
+  }
+  return [`${baseName}.cmd`, `${baseName}.exe`, `${baseName}.bat`, baseName];
+}
+
+function findExecutableInDirs(names, dirs) {
+  const seen = new Set();
+  for (const name of names) {
+    const fileNames = candidateBinNames(name);
+    for (const dir of dirs) {
+      if (!dir) continue;
+      for (const fileName of fileNames) {
+        const candidate = join(dir, fileName);
+        if (seen.has(candidate)) continue;
+        seen.add(candidate);
+        if (isExecutableFile(candidate)) return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+function buildBasePathEnv() {
   const extraPaths =
     process.platform === "win32"
       ? [
           join(homedir(), ".local", "bin"),
           join(homedir(), ".npm-global", "bin"),
+          ...(process.env.APPDATA ? [join(process.env.APPDATA, "npm")] : []),
         ]
       : [
           "/opt/homebrew/bin",
@@ -35,30 +69,41 @@ function buildEnv() {
           "/bin",
         ];
   const currentPath = process.env.PATH || process.env.Path || "";
-  const parts = currentPath ? currentPath.split(delimiter) : [];
+  const parts = currentPath ? currentPath.split(delimiter).filter(Boolean) : [];
+  const seen = new Set(
+    process.platform === "win32" ? parts.map((p) => p.toLowerCase()) : parts
+  );
   for (const p of extraPaths) {
-    if (p && !parts.includes(p)) parts.push(p);
+    const key = process.platform === "win32" ? p.toLowerCase() : p;
+    if (p && !seen.has(key)) {
+      seen.add(key);
+      parts.push(p);
+    }
   }
-  return {
-    ...process.env,
-    PATH: parts.join(delimiter),
-    NO_COLOR: "1",
-  };
+  return parts.join(delimiter);
+}
+
+function buildEnv() {
+  const env = { ...process.env };
+  if (process.platform === "win32") {
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === "path") delete env[key];
+    }
+  }
+  env.PATH = buildBasePathEnv();
+  env.NO_COLOR = "1";
+  return env;
 }
 
 function resolveCodexBin() {
-  const candidates = [
-    process.env.CODEX_BIN,
-    "/opt/homebrew/bin/codex",
-    "/usr/local/bin/codex",
-    join(homedir(), ".npm-global", "bin", "codex"),
-    join(homedir(), ".local", "bin", "codex"),
-  ].filter(Boolean);
-
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return "codex";
+  if (process.env.CODEX_BIN) return process.env.CODEX_BIN;
+  const dirs = [
+    ...(process.platform !== "win32" ? ["/opt/homebrew/bin", "/usr/local/bin"] : []),
+    join(homedir(), ".npm-global", "bin"),
+    join(homedir(), ".local", "bin"),
+    ...buildBasePathEnv().split(delimiter).filter(Boolean),
+  ];
+  return findExecutableInDirs(["codex"], dirs) || "codex";
 }
 
 function validateCwd(cwd) {
@@ -87,13 +132,62 @@ function truncateText(str, maxChars = MAX_MESSAGE_CHARS) {
   return `${str.slice(0, half)}\n\n...[truncated ${str.length - maxChars} chars]...\n\n${str.slice(-half)}`;
 }
 
+function quoteWindowsCmdArg(arg) {
+  const s = String(arg);
+  if (/[\r\n\0]/.test(s)) {
+    throw new Error("Windows .cmd/.bat invocation cannot pass newline or NUL characters in CLI arguments.");
+  }
+  const escaped = s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1");
+  return `"${escaped}"`;
+}
+
+function terminateChildProcess(child, force = false) {
+  if (process.platform === "win32" && child.pid) {
+    try {
+      const killer = spawn(
+        "taskkill",
+        ["/PID", String(child.pid), "/T", ...(force ? ["/F"] : [])],
+        { stdio: "ignore", windowsHide: true }
+      );
+      killer.unref();
+    } catch {}
+    return;
+  }
+  try {
+    child.kill(force ? "SIGKILL" : "SIGTERM");
+  } catch {}
+}
+
 function runProcess(bin, args, { cwd, stdinText, timeoutSec }) {
   return new Promise((resolve) => {
-    const child = spawn(bin, args, {
+    const isWinBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+    let spawnBin = bin;
+    let spawnArgs = args;
+    const spawnOpts = {
       cwd,
       env: buildEnv(),
       stdio: ["pipe", "pipe", "pipe"],
-    });
+      ...(process.platform === "win32" ? { windowsHide: true } : {}),
+    };
+
+    if (isWinBatch) {
+      try {
+        const cmdLine = `"${[quoteWindowsCmdArg(bin), ...args.map(quoteWindowsCmdArg)].join(" ")}"`;
+        spawnBin = process.env.ComSpec || "cmd.exe";
+        spawnArgs = ["/d", "/s", "/c", cmdLine];
+        spawnOpts.windowsVerbatimArguments = true;
+      } catch (err) {
+        resolve({
+          exitCode: -1,
+          stdout: "",
+          stderr: `Process spawn error: ${err.message}`,
+          timedOut: false,
+        });
+        return;
+      }
+    }
+
+    const child = spawn(spawnBin, spawnArgs, spawnOpts);
 
     let stdout = "";
     let stderr = "";
@@ -101,12 +195,10 @@ function runProcess(bin, args, { cwd, stdinText, timeoutSec }) {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGTERM");
+      terminateChildProcess(child, false);
       setTimeout(() => {
         if (!child.killed) {
-          try {
-            child.kill("SIGKILL");
-          } catch {}
+          terminateChildProcess(child, true);
         }
       }, 5000).unref();
     }, timeoutSec * 1000);
@@ -1018,11 +1110,12 @@ async function runCliMode(cliArgs) {
   let rawJson = "";
   const argsIdx = cliArgs.indexOf("--args");
   const fileIdx = cliArgs.indexOf("--args-file");
+  const isNoArgTool = toolName === "codex_status" || toolName === "status";
   if (argsIdx !== -1 && cliArgs[argsIdx + 1] !== undefined) {
     rawJson = cliArgs[argsIdx + 1];
   } else if (fileIdx !== -1 && cliArgs[fileIdx + 1]) {
     rawJson = readFileSync(cliArgs[fileIdx + 1], "utf8");
-  } else if (!process.stdin.isTTY) {
+  } else if (!isNoArgTool && !process.stdin.isTTY) {
     const chunks = [];
     for await (const chunk of process.stdin) {
       chunks.push(chunk);
