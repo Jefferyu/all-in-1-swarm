@@ -1,0 +1,385 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { canonical, hash } from "../lib/canonical.mjs";
+import { apply, closeRound, exportReport, openRun, resume, selectTicket, status, stop, submit, vote } from "../lib/machine.mjs";
+import { currentVotes } from "../lib/verify.mjs";
+import { fixture, reviewer, veto } from "./fixtures.mjs";
+
+const bin = fileURLToPath(new URL("../bin/all-in-1-swarm-evolve.mjs", import.meta.url));
+const engine = new URL("../lib/machine.mjs", import.meta.url).href;
+const baselineAlpha = "score 20\nnote stable\n";
+const baselineBeta = "quality 20\nnote stable\n";
+const candidateAlpha = "score 60\nnote stable\n";
+const candidateBeta = "quality 45\nnote stable\n";
+const file = (run, name) => path.join(run.repo, name);
+const read = (run, name) => fs.readFileSync(file(run, name), "utf8");
+
+function propose(run, alpha = candidateAlpha, beta) {
+  const selection = run.select();
+  run.edit(selection, alpha, beta);
+  return run.submit(selection);
+}
+
+function passPanel(run, candidate) {
+  let current = candidate;
+  for (let seat = 0; seat < candidate.panel.length; seat++) {
+    assert.equal(current.seat, seat);
+    const verification = run.verify(current);
+    assert.equal(verification.replay.passed, true);
+    current = run.vote(verification, "PASS");
+  }
+  assert.equal(current.status, "ADMITTED");
+  return current;
+}
+
+function releaseFiles(run) {
+  const finalist = passPanel(run, propose(run, candidateAlpha, candidateBeta));
+  assert.equal(run.close().phase, "RELEASE_READY");
+  return { ...run.request(), bundle: finalist.bundle };
+}
+
+function interruptAfterRename(run, command, input, checkpoint) {
+  // Interrupt a separate writer after a real journal or repository rename, leaving its lock behind.
+  const script = `
+    import fs from "node:fs";
+    import path from "node:path";
+    const [engine, serializedOptions, command, serializedInput, checkpoint] = process.argv.slice(1);
+    const options = JSON.parse(serializedOptions);
+    const machine = await import(engine);
+    const store = machine.openRun(options);
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      const afterFirstFile = checkpoint === "first-file" && to === path.join(options.repo, "alpha.txt");
+      const afterEvalReceipt = checkpoint === "eval-receipt" &&
+        path.dirname(to) === store.file("transactions", "operations") && JSON.parse(fs.readFileSync(to)).receipt;
+      if (afterFirstFile || afterEvalReceipt) process.kill(process.pid, "SIGKILL");
+    };
+    machine[command](store, JSON.parse(serializedInput));
+  `;
+  assert.throws(() => execFileSync(process.execPath, ["--input-type=module", "--eval", script,
+    engine, JSON.stringify(run.options), command, JSON.stringify(input), checkpoint], { timeout: 10000 }),
+  { signal: "SIGKILL" });
+}
+
+test("a run admits a candidate only after unanimous replay-backed review, then releases and reports it", t => {
+  const run = fixture(t, { publicTarget: 600000 });
+  assert.equal(run.result.phase, "ACTIVE");
+  assert.equal(status(run.store).best, 200000);
+  assert.equal(exportReport(run.store).baseline.snapshot, run.result.baseline);
+  const selection = run.select();
+  assert.equal(selection.ticket.round, 0);
+  assert.equal(selection.ticket.status, "SELECTED");
+  assert.equal(selection.brief.startingSnapshot, run.result.baseline);
+  assert.equal(fs.readFileSync(path.join(selection.workspaceSeed, "alpha.txt"), "utf8"), baselineAlpha);
+  run.edit(selection, candidateAlpha);
+
+  const candidate = run.submit(selection);
+  assert.equal(candidate.status, "VERIFYING");
+  assert.equal(status(run.store).missingEvidence, 0);
+  assert.throws(() => run.verify(candidate, 1), { code: "UNEXPECTED_VERIFIER_SEAT" });
+  assert.throws(() => run.close(), { code: "ROUND_UNRESOLVED" });
+  assert.throws(() => apply(run.store, { ...run.request(), bundle: candidate.bundle }), { code: "RELEASE_NOT_READY" });
+
+  const first = run.verify(candidate);
+  assert.equal(first.replay.passed, true);
+  const next = run.vote(first, "PASS");
+  assert.equal(next.status, "VERIFYING");
+  assert.equal(next.seat, 1);
+  assert.equal(status(run.store).best, 200000);
+  const second = run.verify(next);
+  assert.equal(second.replay.passed, true);
+  const admitted = run.vote(second, "PASS");
+  assert.equal(admitted.status, "ADMITTED");
+  assert.equal(status(run.store).best, 600000);
+
+  const close = run.request();
+  const released = closeRound(run.store, close);
+  assert.equal(released.phase, "RELEASE_READY");
+  assert.equal(released.reason, "PUBLIC_TARGET");
+  assert.equal(released.release.bundle, candidate.bundle);
+  const calls = run.calls().length;
+  assert.equal(canonical(closeRound(run.store, close)), canonical(released));
+  assert.equal(run.calls().length, calls);
+
+  const report = exportReport(openRun(run.options));
+  assert.equal(report.finalist.artifact, candidate.artifact);
+  assert.deepEqual(report.finalist.parents, [report.baseline.artifact]);
+  assert.deepEqual(report.votes.map(({ verdict, bundle }) => [verdict, bundle]), [
+    ["PASS", candidate.bundle], ["PASS", candidate.bundle],
+  ]);
+  assert.deepEqual({ ...report.hidden }, { passed: true });
+  assert.equal(JSON.stringify(report).includes("sealed-case-marker"), false);
+  assert.equal(read(run, "alpha.txt"), baselineAlpha);
+});
+
+test("a hard veto permits one repair and the new content hash requires a fresh unanimous vote", t => {
+  const run = fixture(t);
+  const original = propose(run, "score 45\nnote stable\n");
+  const first = run.verify(original);
+  const originalPass = run.ballot(first, "PASS");
+  const second = run.verify(vote(run.store, originalPass));
+  assert.equal(run.vote(second, "VETO", veto(second.replay)).status, "REPAIRABLE");
+  assert.throws(() => run.close(), { code: "ROUND_UNRESOLVED" });
+
+  const repair = run.select();
+  assert.equal(repair.ticket.repairOf, original.artifact);
+  assert.equal(repair.ticket.root, original.ticket);
+  assert.equal(repair.brief.repair.bundle, original.bundle);
+  run.edit(repair, candidateAlpha);
+  const revised = run.submit(repair);
+  assert.equal(revised.status, "VERIFYING");
+  assert.equal(run.store.bundle(original.bundle).manifest.content_sha256, original.bundle);
+  assert.equal(run.store.bundle(revised.bundle).manifest.content_sha256, revised.bundle);
+  assert.notEqual(revised.bundle, original.bundle);
+  assert.deepEqual(currentVotes(run.store.state(), run.store.state().tickets[revised.ticket]), []);
+  assert.equal(revised.seat, 0);
+  assert.throws(() => vote(run.store, { ...originalPass, ...run.request(), ticket: revised.ticket }),
+    { code: "STALE_VERIFICATION" });
+  assert.throws(() => run.verify(revised, 1), { code: "UNEXPECTED_VERIFIER_SEAT" });
+
+  const fresh = run.verify(revised);
+  assert.notEqual(fresh.replay.receipt, first.replay.receipt);
+  const last = run.verify(run.vote(fresh, "PASS"));
+  assert.equal(run.vote(last, "VETO", veto(last.replay)).status, "REJECTED");
+  assert.equal(run.select().reason, "ROUND_FULL");
+  assert.equal(run.close().phase, "ACTIVE");
+  const report = exportReport(run.store);
+  assert.equal(report.rounds[0].tickets.length, 2);
+  assert.deepEqual(report.repairs, [original.ticket]);
+  assert.equal(report.best, 200000);
+});
+
+test("two consecutive split generations pause until resume records a same-contract adjudication", t => {
+  const run = fixture(t);
+  for (const [index, score] of [40, 55].entries()) {
+    const candidate = propose(run, `score ${score}\nnote stable\n`);
+    const next = run.vote(run.verify(candidate), "PASS");
+    const objection = run.verify(next);
+    assert.equal(run.vote(objection, "VETO", veto(objection.replay)).status, "REPAIRABLE");
+    const repair = run.select();
+    run.edit(repair, `score ${score + 1}\nguard-fail\n`);
+    assert.equal(run.submit(repair).reason, "GUARD_INVARIANT_FAILED");
+    assert.equal(run.close().phase, index === 0 ? "ACTIVE" : "PAUSED_DEADLOCK");
+  }
+  const paused = status(run.store);
+  assert.equal(paused.reason, "SPLIT_GENERATIONS");
+  assert.deepEqual(paused.disputedRules, ["schema"]);
+  assert.deepEqual(exportReport(run.store).rounds.map(round => round.split), [true, true]);
+  assert.throws(() => run.select(), { code: "RUN_NOT_ACTIVE" });
+
+  const request = { ...run.request(), preflight: run.preflight };
+  const adjudication = { contract: paused.contract, rules: paused.disputedRules,
+    clarification: "Apply the frozen schema invariant at the serialization boundary." };
+  assert.throws(() => resume(run.store, request), { code: "ADJUDICATION_REQUIRED" });
+  assert.throws(() => resume(run.store, { ...request, adjudication: { ...adjudication, rules: [] } }),
+    { code: "INVALID_ADJUDICATION" });
+  assert.throws(() => resume(run.store, { ...request, adjudication: { ...adjudication, contract: hash("test", "other") } }),
+    { code: "NEW_RUN" });
+  const revision = run.store.state().rev;
+  const resumed = resume(run.store, { ...request, adjudication });
+  assert.equal(resumed.phase, "ACTIVE");
+  assert.deepEqual(resumed.disputedRules, []);
+  assert.equal(resumed.round, 2);
+  assert.equal(resumed.contract, paused.contract);
+  const entry = JSON.parse(fs.readFileSync(run.store.file("transactions", `adjudication-${revision}.json`)));
+  assert.equal(canonical(run.store.json(entry.evidence)), canonical(adjudication));
+  assert.equal(run.select().ticket.round, 2);
+});
+
+test("a missing reviewer refreshes the plan epoch and restarts the same bundle at seat zero", t => {
+  const run = fixture(t);
+  const candidate = propose(run);
+  const first = run.verify(candidate);
+  const next = run.vote(first, "PASS");
+  const stale = run.ballot(run.verify(next), "PASS");
+  assert.deepEqual(candidate.panel, ["anthropic-reviewer", "xai-reviewer"]);
+  const preflight = { ...run.preflight, preflight: hash("preflight", "replacement"),
+    reviewers: [run.preflight.reviewers[0], reviewer("google", 3)] };
+  assert.equal(resume(run.store, { ...run.request(), preflight }).missingEvidence, 0);
+  const refreshed = run.select();
+  assert.equal(refreshed.ticket, candidate.ticket);
+  assert.equal(refreshed.bundle, candidate.bundle);
+  assert.equal(refreshed.planEpoch, candidate.planEpoch + 1);
+  assert.deepEqual(refreshed.panel, ["anthropic-reviewer", "google-reviewer"]);
+  assert.deepEqual(currentVotes(run.store.state(), run.store.state().tickets[candidate.ticket]), []);
+  assert.throws(() => vote(run.store, stale), { code: "STALE_VERIFICATION" });
+  assert.throws(() => run.verify(refreshed, 1), { code: "UNEXPECTED_VERIFIER_SEAT" });
+  passPanel(run, refreshed);
+  assert.deepEqual(exportReport(run.store).votes.map(({ planEpoch, seat }) => [planEpoch, seat]), [
+    [candidate.planEpoch, 0], [refreshed.planEpoch, 0], [refreshed.planEpoch, 1],
+  ]);
+});
+
+for (const [limit, reason] of [["rounds", "ROUND_LIMIT"], ["attempts", "ATTEMPT_LIMIT"]]) {
+  test(`the ${limit} limit closes a run without a finalist`, t => {
+    const run = fixture(t, { limits: { [limit]: 1 } });
+    assert.equal(propose(run, "score 50\nguard-fail\n").reason, "GUARD_INVARIANT_FAILED");
+    const closed = run.close();
+    assert.equal(closed.phase, "NO_FINALIST");
+    assert.equal(closed.reason, reason);
+    assert.equal(closed.round, 1);
+    assert.equal(closed.attempts, 1);
+    assert.equal(closed.reserved.evalCalls, 0);
+    assert.equal(run.calls().some(({ purpose }) => purpose === "hidden"), false);
+  });
+}
+
+test("a material improvement restarts the stagnation window", t => {
+  const run = fixture(t, { profile: { minRounds: 2, patience: 2 } });
+  passPanel(run, propose(run));
+  assert.equal(run.close().phase, "ACTIVE");
+  assert.equal(propose(run, "score 70\nguard-fail\n").status, "REJECTED");
+  assert.equal(run.close().phase, "ACTIVE");
+  assert.equal(propose(run, "score 80\nguard-fail\n").status, "REJECTED");
+  const closed = run.close();
+  assert.equal(closed.phase, "RELEASE_READY");
+  assert.equal(closed.reason, "STAGNATION");
+  assert.deepEqual(exportReport(run.store).rounds.map(round => round.material), [true, false, false]);
+});
+
+test("explicit stop cancels a selected ticket, releases its reservation and permits resume", t => {
+  const run = fixture(t);
+  const selection = run.select();
+  const stopped = stop(run.store, run.request());
+  assert.equal(stopped.phase, "STOPPED");
+  assert.equal(stopped.reason, "USER_STOP");
+  assert.equal(stopped.currentTicket, null);
+  assert.equal(canonical(stopped.reserved), canonical(run.store.config().limits.hiddenReserve));
+  assert.equal(exportReport(run.store).tickets[0].status, "CANCELLED");
+  assert.throws(() => run.submit(selection), { code: "UNEXPECTED_TICKET" });
+  assert.throws(() => run.select(), { code: "RUN_NOT_ACTIVE" });
+  assert.equal(resume(run.store, { ...run.request(), preflight: run.preflight }).phase, "ACTIVE");
+  assert.equal(run.close().round, 1);
+  assert.notEqual(run.select().ticket.id, selection.ticket.id);
+});
+
+test("retrying a crashed submit reuses durable work and idempotent replay never bills twice", t => {
+  const run = fixture(t);
+  const request = run.request();
+  const selection = selectTicket(run.store, request);
+  assert.equal(canonical(selectTicket(run.store, request)), canonical(selection));
+  run.edit(selection, candidateAlpha);
+  const submission = run.submission(selection);
+  const before = run.store.state();
+  const baselineCalls = run.calls().length;
+  interruptAfterRename(run, "submit", submission, "eval-receipt");
+  const inFlight = run.store.file("transactions", "operations");
+  assert.equal(fs.readdirSync(inFlight).length, 1);
+  assert.equal(run.store.state().rev, before.rev);
+  assert.equal(run.calls().length, baselineCalls + 1);
+
+  const reopened = openRun(run.options);
+  const recovered = submit(reopened, submission);
+  assert.equal(recovered.status, "VERIFYING");
+  assert.deepEqual(fs.readdirSync(inFlight), []);
+  assert.equal(run.calls().filter(call => call.purpose === "guard").length, 1);
+  const committed = reopened.state();
+  assert.equal(committed.usage.evalCalls, run.calls().length);
+  assert.equal(committed.usage.dispatches, before.usage.dispatches + 1);
+  assert.equal(canonical(submit(reopened, submission)), canonical(recovered));
+  assert.equal(reopened.state().rev, committed.rev);
+  assert.equal(canonical(reopened.state().usage), canonical(committed.usage));
+  assert.throws(() => submit(reopened, { ...submission, hypothesis: "Different contents" }), { code: "CONFLICT" });
+});
+
+test("multi-file apply completes after an interruption and replays the original result", t => {
+  const run = fixture(t, { publicTarget: 600000 });
+  const request = releaseFiles(run);
+  interruptAfterRename(run, "apply", request, "first-file");
+  assert.equal(read(run, "alpha.txt"), candidateAlpha);
+  assert.equal(read(run, "beta.txt"), baselineBeta);
+  assert.equal(status(run.store).phase, "RELEASE_READY");
+
+  const reopened = openRun(run.options);
+  const result = apply(reopened, request);
+  assert.equal(result.phase, "APPLIED");
+  assert.deepEqual(result.changedPaths, ["alpha.txt", "beta.txt"]);
+  assert.equal(read(run, "alpha.txt"), candidateAlpha);
+  assert.equal(read(run, "beta.txt"), candidateBeta);
+  const report = exportReport(reopened);
+  assert.equal(report.applied.after, report.finalist.snapshot);
+  assert.equal(report.applied.before, run.result.baseline);
+  assert.equal(canonical(apply(reopened, request)), canonical(result));
+});
+
+test("apply refuses a mid-apply user edit and preserves the remaining baseline file", t => {
+  const run = fixture(t, { publicTarget: 600000 });
+  const request = releaseFiles(run);
+  interruptAfterRename(run, "apply", request, "first-file");
+  fs.writeFileSync(file(run, "alpha.txt"), "user edit\n");
+
+  assert.throws(() => apply(openRun(run.options), request), { code: "APPLY_CONFLICT", message: "alpha.txt" });
+  assert.equal(read(run, "alpha.txt"), "user edit\n");
+  assert.equal(read(run, "beta.txt"), baselineBeta);
+  assert.equal(status(run.store).phase, "RELEASE_READY");
+  assert.equal(exportReport(run.store).applied, null);
+});
+
+test("apply protects frozen baseline files before and after creating its journal", t => {
+  const run = fixture(t, { publicTarget: 600000 });
+  const candidate = passPanel(run, propose(run));
+  assert.equal(run.close().phase, "RELEASE_READY");
+  assert.deepEqual(run.store.bundle(candidate.bundle).manifest.files.map(({ path }) => path), ["alpha.txt"]);
+  const request = { ...run.request(), bundle: candidate.bundle };
+
+  fs.writeFileSync(file(run, "beta.txt"), "before apply edit\n");
+  assert.throws(() => apply(run.store, request), { code: "BASELINE_DRIFT" });
+  assert.equal(fs.existsSync(run.store.file("transactions", "apply.json")), false);
+  assert.equal(read(run, "alpha.txt"), baselineAlpha);
+  assert.equal(read(run, "beta.txt"), "before apply edit\n");
+
+  fs.writeFileSync(file(run, "beta.txt"), baselineBeta);
+  interruptAfterRename(run, "apply", request, "first-file");
+  fs.writeFileSync(file(run, "beta.txt"), "mid-apply edit\n");
+  assert.throws(() => apply(openRun(run.options), request), { code: "APPLY_CONFLICT" });
+  assert.equal(read(run, "beta.txt"), "mid-apply edit\n");
+  assert.equal(read(run, "alpha.txt"), candidateAlpha);
+});
+
+test("CLI handles JSON over stdin and files, explicit run selection, and ambiguous runs", t => {
+  const run = fixture(t, { start: false, mode: "optimize" });
+  const state = ["--state-dir", run.options.stateDir];
+  const selected = [...state, "--run", run.options.run];
+  const invoke = (args, input) => execFileSync(process.execPath, [bin, ...args], {
+    cwd: run.repo, encoding: "utf8", input, timeout: 10000,
+  });
+  const json = (args, input) => JSON.parse(invoke([...args, "--json"], input));
+  const cliError = (args, status, code, input) => assert.throws(() => json(args, input), error => {
+    assert.equal(error.status, status);
+    assert.equal(JSON.parse(error.stdout).error.code, code);
+    assert.equal(error.stderr, "");
+    return true;
+  });
+
+  const gate = json(["ambiguity", "--input", "-"], "[]\n");
+  assert.equal(gate.passed, false);
+  assert.equal(gate.next.prerequisite, "baseline");
+  assert.equal(json(["ambiguity"], JSON.stringify({ interview: run.input.config.interview })).passed, true);
+  cliError(["status", ...selected], 3, "RUN_NOT_FOUND");
+  cliError(["init", ...selected, "--input", "-"], 2, "INTERVIEW_REQUIRED",
+    JSON.stringify({ ...run.input, config: { ...run.input.config, interview: [] } }));
+
+  const input = path.join(run.root, "init.json");
+  fs.writeFileSync(input, JSON.stringify(run.input));
+  const launched = json(["init", ...selected, "--input", input]);
+  assert.equal(launched.run, run.options.run);
+  assert.equal(launched.phase, "ACTIVE");
+  assert.equal(json(["status", ...state]).contract, launched.contract);
+  assert.match(invoke(["status", ...selected]), /^run: fixture$/m);
+  const report = json(["report", ...selected, "--repo", run.repo]);
+  assert.equal(report.mode, "optimize");
+  assert.equal(report.baseline.snapshot, launched.baseline);
+  assert.equal(report.baseline.scalar, 200000);
+  assert.equal(report.lineage.length, 1);
+  assert.deepEqual(report.votes, []);
+  assert.equal(report.hidden, null);
+
+  json(["init", ...state, "--run=other", "--input=-"], JSON.stringify({ ...run.input, requestId: "init-other" }));
+  cliError(["status", ...state], 3, "AMBIGUOUS_RUN");
+  assert.equal(json(["status", ...selected]).run, run.options.run);
+});

@@ -48,6 +48,7 @@ AGY_CONFIG_DIR="${HOME}/.gemini/config"
 PLUGINS_DIR="${AGY_CONFIG_DIR}/plugins"
 SKILLS_DIR="${AGY_CONFIG_DIR}/skills"
 FEISHU_BRIDGE_DIR="${AGY_CONFIG_DIR}/feishu-bridge"
+EVOLVE_ENGINE_DIR="${AGY_CONFIG_DIR}/evolve-engine"
 ENV_FILE="${HOME}/.config/coding-bridge.env"
 FEISHU_ENV_FILE="${HOME}/.config/feishu-bridge.env"
 
@@ -211,8 +212,21 @@ EOF
   chmod 755 "${BIN_DIR}/all-in-1-swarm-feishu"
 fi
 
-# 4. Symlink global /all-in-1-swarm skill (live edits in repo take effect immediately)
-ln -sfn "${REPO_DIR}/skills/all-in-1-swarm" "${SKILLS_DIR}/all-in-1-swarm"
+# 4. Install the evolution runtime and link the global skills.
+rm -rf "${EVOLVE_ENGINE_DIR}"
+cp -R "${REPO_DIR}/evolve-engine" "${EVOLVE_ENGINE_DIR}"
+chmod 755 "${EVOLVE_ENGINE_DIR}/bin/all-in-1-swarm-evolve.mjs"
+
+cat > "${BIN_DIR}/all-in-1-swarm-evolve" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec $(printf '%q %q' "${NODE_BIN}" "${EVOLVE_ENGINE_DIR}/bin/all-in-1-swarm-evolve.mjs") "\$@"
+EOF
+chmod 755 "${BIN_DIR}/all-in-1-swarm-evolve"
+
+for skill in all-in-1-swarm all-in-1-swarm-evolve all-in-1-swarm-optimize; do
+  ln -sfn "${REPO_DIR}/skills/${skill}" "${SKILLS_DIR}/${skill}"
+done
 
 # 5. Initialize ~/.config/coding-bridge.env (never overwrite existing keys)
 if [[ -f "${ENV_FILE}" ]]; then
@@ -267,3 +281,4 @@ echo "  2. Optional: sign in to Grok OAuth:                      grok login (or 
 echo "  3. Add API keys for Anthropic-compatible models in:      ${ENV_FILE}"
 echo "  4. Start a new Antigravity chat and run:                 /all-in-1-swarm <your task>"
 echo "  5. Optional Feishu mobile control (1-step guided setup): all-in-1-swarm-feishu setup (or ./setup_feishu.sh)"
+echo "  6. Start a scored improvement run:                     /all-in-1-swarm-evolve or /all-in-1-swarm-optimize"

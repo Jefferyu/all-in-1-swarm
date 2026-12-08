@@ -13,6 +13,9 @@ description: >-
 
 # All-in-1 Multi-Model Swarm (`/all-in-1-swarm`)
 
+For scored search over a frozen baseline, use [`/all-in-1-swarm-evolve`](../all-in-1-swarm-evolve/SKILL.md).
+For focused refinement of a working baseline, use [`/all-in-1-swarm-optimize`](../all-in-1-swarm-optimize/SKILL.md).
+
 When this skill is invoked, **you MUST act as the native Swarm Coordinator** and use the `swarm` tool to run a full multi-agent swarm—serving as a drop-in replacement for `/swarm` that automatically coordinates all ready external model engines (`codex-worker`, `claude-oauth-worker`, `grok-oauth-worker`, `anthropic-worker`, `xai-worker`, `glm-worker`, `minimax-worker`, `deepseek-worker`, `kimi-worker`, `qwen-worker`, `mimo-worker`, `hy4-worker`, `openrouter-worker`, and any custom `<prefix>-worker`) alongside Antigravity's native Gemini & Google Search capabilities.
 
 > **Explicit `swarm` tool authorization:** This skill explicitly instructs you to call the `swarm` tool (`title`, `models`, `add`, `status`, `model`, `kill`) to create and manage a native swarm session for the user's request.

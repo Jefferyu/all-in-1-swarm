@@ -1,0 +1,83 @@
+# Evolution engine operations
+
+The **ShinkaEvolve × GEPA × Swarm** loop uses ShinkaEvolve-style island archives, novelty screening, and weighted parent selection. GEPA-style public case scores and actionable diagnostic traces (ASI) feed reflection and Pareto search. Native Swarm dispatches heterogeneous workers and independent reviewers. The engine selects each ticket, budgets work, freezes evidence, and decides admission and release.
+
+## CLI and state
+
+The installer provides `~/.local/bin/all-in-1-swarm-evolve`. From a checkout the equivalent entry point is `node evolve-engine/bin/all-in-1-swarm-evolve.mjs`. The engine uses Node 20 or newer and the standard library. The optimizer uses this same binary with `config.mode: "optimize"` at initialization.
+
+```sh
+printf '[]\n' | all-in-1-swarm-evolve ambiguity --input - --json
+all-in-1-swarm-evolve init --repo . --state-dir "$RUN_STATE" --run parser-search --input "$INIT_JSON" --json
+all-in-1-swarm-evolve status --repo . --state-dir "$RUN_STATE" --run parser-search --json
+all-in-1-swarm-evolve report --repo . --state-dir "$RUN_STATE" --run parser-search --json
+```
+
+`RUN_STATE` is an absolute directory outside the repository. The default is `~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve`. `--repo` defaults to the current directory. Use `--run` once a run ID is known, and preserve the same repository and state root for every step. `--input FILE` and `--input -` select a JSON file or stdin. `--json` emits one result or error object on stdout. Exit codes are 0 for a result, 1 for runtime errors, 2 for usage or contract errors, 3 for state or conflicts, 4 for evidence or evaluation errors, and 5 for resource limits.
+
+Every mutation requires a unique `requestId` in its JSON object. Retrying the same mutation requires the same ID and payload. A committed request replays its saved response, and a reused ID with a different payload returns `CONFLICT`. After interruption, retry the outstanding request and inspect status before dispatching more work. The journal can reuse completed operations or mark an operation with an unknown outcome incomplete and charge its reservation.
+
+| Command | JSON input in addition to `requestId` and effect |
+| --- | --- |
+| `ambiguity` | Answer array or `{ "interview": [...] }`, without `requestId`. Returns the gate and next item. |
+| `init` | `config`, `preflight`, `inputs`. Freezes the baseline and runs its public evaluation. |
+| `status` | No input. Shows phase, current ticket, missing evidence, budget, disputed rules, and release bundle. |
+| `select` | No additional fields. Returns the active ticket or selects a funded ticket with a `workspaceSeed`, `brief`, and optional `researchTask`. `closeRound: true` indicates the round can be closed. |
+| `record-research` | `ticket`, `card`, `dispatchReceipt`. Settles an assigned research dispatch and returns the frozen `researchReceipt` and updated brief. |
+| `submit` | `ticket`, `workspace`, `hypothesis`, `researchReceipt` (or `null`), `dispatchReceipt`. Uses the assigned workspace and imports a scoped proposal. |
+| `verify-eval` | `ticket`, `bundle`, `planEpoch`, `seat`. Runs the public replay for the expected seat and returns its receipt, read-only evidence paths, brief, operation, and reviewer. |
+| `vote` | The replay identity above, `receipt`, `verdict`, `findings`, `dispatchReceipt`. Uses the latest replay response for that seat and retry. |
+| `close-round` | No additional fields. Closes resolved slots, updates archive and lessons, and finalizes a release if due. |
+| `resume` | `preflight` with fresh readiness. For `PAUSED_DEADLOCK`, add `adjudication` with `contract`, exact `rules` from `status.disputedRules`, and the user's nonblank `clarification`. Pending apply recovery can return an `APPLIED` result. |
+| `stop` | No additional fields. Pauses in `STOPPED`. A selected but unsubmitted ticket is cancelled. |
+| `apply` | `bundle` matching the `RELEASE_READY` finalist. Applies the journaled manifest to the frozen inventory. |
+| `report` | No input. Shows lineage, frontier, votes, replay receipts, and public release status. Hidden evidence is represented only by its outcome. |
+| `materialize` | Optional `artifact`, `bundle`, or `snapshot` selector (at most one), and optional `destination`. Exports the baseline by default to a fresh temporary directory, outside the project and state paths. Uses no `requestId`. |
+
+## Initialization contract
+
+Use the passed interview records, repository evidence, and readiness from the current turn. The checkout's `evolve-engine/lib/contract.mjs` defines exact shapes and defaults, and `evolve-engine/test/fixtures.mjs` contains a complete fixture payload. The fixture's test adapter is for exercising the protocol. Use an actual isolated evaluator adapter for a release run.
+
+| Payload area | Required evidence and fields |
+| --- | --- |
+| `config` | `mode`, `goal`, relative-path `inventory`, `environment` digest, `interview`, `scope`, `evaluation`, `release`, `limits`. An optional seed makes search reproducible. `profile` may override mode defaults. |
+| `config.scope[]` | `id`, `path`, `kind` (`file`, `key`, `block`), `media` (`code`, `prompt`, `json`, `yaml`, `toml`), `key` (path array or `null`), `block` (index or `null`), `operations`. Represent an intentional create or delete as a file unit. |
+| `config.evaluation` | `tier`, `runner`, `verifierRunner`, `aggregation` digest, `coords`, `invariants`, `reflection`, `validation`, `anchors`, `hiddenPrivateRef`. Coordinates declare `id`, `source` (`combined`, `metric`, `instance`), `field`, `direction` (`max` or `min`), decimal-string `low` and `high`, and nullable `hardFloor`. Exactly one coordinate uses `combined_score`. Each invariant has `id`, `description`, `evidenceRule`. |
+| Runner | Absolute executable at `argv[0]`, `executableHash`, `assets` digests for pinned external inputs, `boundary`, `timeoutMs`, `maxOutputBytes`, and nullable `maxMemoryBytes`. Absolute file arguments must be pinned assets. Keep assets outside the repository. |
+| Splits | Each descriptor contains `id`, `cases`, `inventoryHash`, and `groupsHash`. Cases and case groups are disjoint across reflection, public validation, and hidden release. `anchors` are fixed members of the reflection split. |
+| `config.release` | `endpoint`, normalized `minimumGain` and per-coordinate `floors`, nullable `publicTarget`, and `hiddenPlanHash`. Normalized scores, probabilities, and fractional progress thresholds use integers on a scale of 0 to 1,000,000. |
+| `config.limits` | `evalCalls`, `dispatches`, `activeMs`, integer `money`, `currency`, and `hiddenReserve` containing those four budget counters. `attempts` and `rounds` have mode defaults. `diffBytes` caps the UTF-8 patch at 96 KB (96,000 bytes) or a lower configured value. |
+| `preflight` | `{ preflight, arms, reviewers }` with a digest of readiness evidence, stable principals, provider/model/attested family, transport, cost/time estimates and limits. Arm role and ID come from `contract.mjs`. Reviewers specify `native` and use `transport: "native"` when true. |
+| Private `inputs` | `hidden: { split }`, `groups` keyed by split ID, `assets` mapping content digests to absolute filenames, `newModes`, `rubric` or `null`, and a locally generated 32-byte `coordinatorKey` encoded as hex. Keep this payload and key with the coordinator, outside worker paths and board messages. |
+
+Use engine `hash(domain, value)` from `canonical.mjs` for structured digests. Split inventory uses `hash("split-inventory", cases)`, and group membership uses `hash("split-groups", groups[split.id])`. Pass `hash("hidden", inputs.hidden)` as `hiddenPrivateRef` and `hash("release-plan", inputs.hidden)` as `hiddenPlanHash`. Executables and assets use `sha256(bytes)`. For rubric or new-file modes, follow their digest and parser contract fields in `contract.mjs`.
+
+Each adapter receives JSON on stdin with `version`, `purpose`, `split`, `cases`, `seed`, `block`, `panel`, `boundary`, `maxMemoryBytes`, `workspaces`, `assets`, and `rubric`. Standard output is evaluator JSON with finite numeric `combined_score`, boolean `correct`, and one boolean `checks` entry per invariant. Include `metrics` and `instance_scores` required by the declared coordinates, and optional `asi_trace` entries shaped as `{ unit, diagnosticCode, suggestedAction }` for public reflection. A rubric judging call returns `observations` and `ballots` as its result. An `isolated:<adapter>` wraps output as `{ boundary, result }` and owns enforcement of process isolation and resource limits. The evaluator must use this boundary for hidden release. `local-trusted` is available for a public-only verifier runner with `maxMemoryBytes: null`.
+
+## Search profiles and evaluation fidelity
+
+| Prior | `evolve` | `optimize` |
+| --- | --- | --- |
+| Search goal | Explore diverse structural and Pareto improvements | Refine a working baseline with focused diffs |
+| Attempts / rounds | 32 / 16 | 16 / 8 |
+| Archive | Two islands, four coverage bins, migration every four rounds | Two islands, two bins, migration every two rounds |
+| Reflection batch | Four sampled cases plus anchors | Eight sampled cases plus anchors |
+| Operator bias | More structural rewrites and Pareto exploration, research enabled | More reflective diffs, research off by default, higher latency and cost penalties |
+| Stagnation | Four minimum rounds and four rounds of patience | Three minimum rounds and three rounds of patience |
+
+The engine selects parents with rank, score, coverage, and offspring weighting. A discounted bandit uses observed improvement, coverage, latency, and cost to select funded provider/model/role arms. `combine` is eligible when frozen lineage provides compatible disjoint changes across a common ancestor. Enforced scope, exact duplication, and structural novelty precede measurement. The candidate runs a guard on anchors, then a deterministic public reflection minibatch against its parent. An extra anchor-only observation can supply metrics for behavioral novelty. Full public validation follows promotion through this screen.
+
+| Evaluation tier | Measurement and replay |
+| --- | --- |
+| `deterministic` | One full public trial. Each reviewer replay checks the normalized vector and invariant results against that trial. Hidden release uses candidate and baseline calls. |
+| `noisy-statistical` | Paired candidate/control trials share a seed per block and use seeded order. The default is eight pairs with a one-sided exact sign test at `0.05` and normalized minimum effect `0.01`. Count only differences strictly above the effect floor. Replays check fresh public correctness and floors. Hidden release pairs against the baseline and enforces gain, floors, and significance. |
+| `rubric-hybrid` | Run pinned integer rubric ballots with blinded order reversal. Aggregate each judge's two positions and use the median across judges. Review replays check fresh public correctness and audit the public ballot evidence. Optional `pairedStatistical` also runs the sign test. |
+
+The minimum hidden reserve is two calls for deterministic, four for non-statistical rubric, and `2 × trialCount` for statistical tiers. Reserve active time at the runner timeout for each hidden call. Budget public screening, validation, and a replay plus up to two review dispatches for each chosen seat.
+
+## Verify, release, and apply
+
+- **Review admission.** Stage 0 rebuilds from the frozen baseline and hashed bundle in a fresh `mkdtemp` workspace. Each required seat gets its own replay and independently reviews read-only evidence. The engine prefers cross-family coverage and selects distinct principals. Tier A uses three independent external families, B two, B1 one external plus one native reviewer, and C two native reviewers. An unavailable panel or failed replay leaves `WAITING_VERIFIER`. Every current seat must vote `PASS` to admit.
+- **Repair and refresh.** An evidence-backed hard `VETO` can open one budgeted repair for that root ticket. The manifest's `content_sha256` identifies the immutable bundle. A repair needs a new bundle and fresh approvals. On resume, disappearance of a reviewer still needed by the plan can trigger a new `planEpoch` and a return to seat zero. Prior votes remain in the audit trail. Two consecutive rounds with both `PASS` and hard `VETO` on the same bundle and epoch within each round lead to `PAUSED_DEADLOCK`. A clarification of those rules can resume the existing contract. Changes to the rules themselves require `init` for a new run.
+- **Stopping and release.** The engine checks target, round and attempt limits, remaining resources, and stagnation. `stop` pauses explicitly. At natural completion, the engine freezes the best eligible admitted finalist and evaluates it on the private holdout against the baseline. Outcomes include `NO_FINALIST`, `NO_RELEASE`, and `RELEASE_READY`. Only the exact release bundle can be applied.
+- **Apply.** Confirm the user's apply intent and use the selected bundle hash. `BASELINE_DRIFT` flags inventory divergence before the apply journal is created. `APPLY_CONFLICT` flags divergent contents during an interrupted or in-progress apply. The journal allows re-entry where each changed file still matches its before or after bytes and mode. Surface the error with its affected path when available and preserve the user's changes.

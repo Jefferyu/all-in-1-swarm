@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/i
 ```
 
 1. **Sign in via official CLIs** — `codex login` for ChatGPT Plus/Pro, `claude login` for Claude Pro/Max, and `grok login` for Grok on your xAI/SuperGrok subscription (install the official `grok` CLI first — `curl -fsSL https://x.ai/cli/install.sh | bash` or `npm install -g @xai-official/grok`; use `grok login --device-auth` on headless machines) — and/or add API keys in `~/.config/coding-bridge.env` (`chmod 600`).
-2. **Restart/reload Antigravity** so the plugins & `/all-in-1-swarm` skill are discovered.
+2. **Restart/reload Antigravity** so the plugins and Swarm skills are discovered.
 3. **Invoke the swarm:**
 
 ```text
@@ -43,7 +43,7 @@ Prefer explicit assignment? Name the bees:
 
 The installer copies both bridge plugins into `~/.gemini/config/plugins/`, pins absolute binary
 paths for `node` / `codex` / `claude` (and `grok` when detected), writes the
-`~/.local/bin/{codex-bridge,coding-bridge}` CLI shims, symlinks the global skill,
+`~/.local/bin/{codex-bridge,coding-bridge}` CLI shims, installs the evolution engine, symlinks the three Swarm skills,
 and seeds `~/.config/coding-bridge.env` at `0600` — never overwriting credentials you already have.
 
 ### What you get on the first run
@@ -53,6 +53,30 @@ and seeds `~/.config/coding-bridge.env` at `0600` — never overwriting credenti
 - **Adversarial verification** — a *different model family* audits the diff and runs the real test suite before anything lands.
 - **Specialized routing** — web search stays on Antigravity's native Google Search; raster images go to Codex `image_gen`.
 - **Graceful degradation & native `/swarm` fallback** — fresh preflight on every run skips unlogged-in OAuth or missing-key providers (never spawning broken workers), and falls back seamlessly to Antigravity's original native `/swarm` if zero external providers are ready.
+
+## Scored evolution and optimization
+
+Use `/all-in-1-swarm-evolve` to explore different ways to improve an artifact. Use `/all-in-1-swarm-optimize` to make focused improvements to a working baseline with a tighter default search budget.
+
+```text
+/all-in-1-swarm-evolve Explore changes to the prompt templates that raise rubric scores while preserving the output schema
+/all-in-1-swarm-optimize Reduce median parser latency while preserving output and memory limits
+```
+
+A Socratic interview pins the baseline, mutable scope, evaluator, invariants, and budget before the first proposal. The 16-item gate requires overall ambiguity `A <= 0.20` and evaluation ambiguity `Eval <= 0.25`, along with pinned prerequisites. Desktop asks one question at a time. Feishu, headless sessions, and `--fast` batch questions under the same gate.
+
+The **ShinkaEvolve × GEPA × Swarm** loop uses a search archive and parent selection, reflection on public cases and diagnostics, and heterogeneous Swarm workers. The local engine supports deterministic, paired statistical, and rubric-based evaluation. A candidate needs a passing replay and unanimous votes from its assigned verifier panel before admission. The finalist must also pass a sealed release evaluation. Repository changes are applied only on request.
+
+| Sub-intent | Effect |
+| --- | --- |
+| `/all-in-1-swarm-evolve status --run ID` | Show the durable phase, budget, pending evidence, and release state. |
+| `/all-in-1-swarm-evolve resume --run ID` | Refresh provider readiness and continue. A deadlock requires clarification of the disputed rules. |
+| `/all-in-1-swarm-evolve stop --run ID` | Pause the run so it can resume later. |
+| `/all-in-1-swarm-evolve apply --run ID` | Apply the exact release-ready bundle after checking for repository drift. |
+
+The same sub-intents work with `/all-in-1-swarm-optimize`. In Feishu, send the full slash command to target the evolution engine. Standalone `/status`, `/resume`, and `/stop` operate on the Feishu conversation.
+
+Both skills use the zero-dependency `all-in-1-swarm-evolve` CLI on Node 20 or later. The optimizer initializes it with `config.mode: "optimize"`. From the run's repository, use `all-in-1-swarm-evolve status --run ID --json` or `all-in-1-swarm-evolve report --run ID --json`. A run initialized with `--state-dir` needs the same state directory on subsequent calls. From a checkout, the entry point is `node evolve-engine/bin/all-in-1-swarm-evolve.mjs`. For setup and all subcommands, see the [interview protocol](skills/all-in-1-swarm-evolve/references/interview-protocol.md) and [engine reference](skills/all-in-1-swarm-evolve/references/algorithm-spec.md).
 
 ## Why not just use `/swarm`?
 
@@ -275,6 +299,7 @@ all-in-1-swarm-feishu start    # listen for Feishu IM events & stream Swarm card
 | Command | Chinese Alias | What it does |
 | :--- | :--- | :--- |
 | `/new [--cwd <path>] [task]` | `/新任务` | Start a fresh `/all-in-1-swarm` session (bare `/new` arms the next message for 10 min) |
+| `/all-in-1-swarm-evolve …` or `/all-in-1-swarm-optimize …` | — | Send a scored search request or run sub-intent to the coordinator. |
 | `/resume [N \| id-prefix]` | `/继续` | Show a numbered mobile Session Picker Card (sorted by newest `.db` mtime + Swarm metadata) or switch sessions |
 | `/sessions` | `/会话` | List recent resumable sessions |
 | `/status` | `/状态` | Show active session, queue state, and live Swarm worker roster |
@@ -316,7 +341,7 @@ cd all-in-1-swarm
 ./install.sh
 ```
 
-`install.sh` copies both plugins into `~/.gemini/config/plugins/`, pins absolute `node` / `codex` / `claude` paths (plus `GROK_BIN` when the `grok` CLI is detected) into the installed `mcp_config.json`, writes the `~/.local/bin` CLI shims, symlinks `skills/all-in-1-swarm` into `~/.gemini/config/skills/`, seeds `~/.config/coding-bridge.env` at `0600` without overwriting existing keys, and validates with `agy plugin validate --strict` when `agy` is present.
+`install.sh` copies both plugins into `~/.gemini/config/plugins/`, pins absolute `node` / `codex` / `claude` paths (plus `GROK_BIN` when the `grok` CLI is detected) into the installed `mcp_config.json`, writes the `~/.local/bin` CLI shims, installs `evolve-engine` in `~/.gemini/config/`, symlinks the three Swarm skills into `~/.gemini/config/skills/`, seeds `~/.config/coding-bridge.env` at `0600` without overwriting existing keys, and validates with `agy plugin validate --strict` when `agy` is present.
 
 **Manual copy / symlink**
 
@@ -370,8 +395,9 @@ Call codex_status and coding_bridge_status(verify_new=true) and summarize all re
 
 ```bash
 rm -rf ~/.gemini/config/plugins/codex-bridge ~/.gemini/config/plugins/coding-bridge ~/.gemini/config/feishu-bridge
-rm -f  ~/.gemini/config/skills/all-in-1-swarm
-rm -f  ~/.local/bin/codex-bridge ~/.local/bin/coding-bridge ~/.local/bin/all-in-1-swarm-feishu
+rm -rf ~/.gemini/config/evolve-engine
+rm -f  ~/.gemini/config/skills/{all-in-1-swarm,all-in-1-swarm-evolve,all-in-1-swarm-optimize}
+rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-swarm-evolve}
 # optional: rm -f ~/.config/coding-bridge.env ~/.config/feishu-bridge.env
 # optional: rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.gemini/antigravity/plugin_data/feishu-bridge
 ```

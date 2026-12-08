@@ -1,0 +1,156 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { EngineError, canonical, isHash, isRecord, parseJSON, requireThat } from "./canonical.mjs";
+import { ambiguity } from "./contract.mjs";
+import {
+  apply, closeRound, exportReport, init, openRun, resume, selectTicket, status, stop, submit, verifyEval, vote,
+} from "./machine.mjs";
+import { materialize, outsideRepo } from "./snapshot.mjs";
+
+const transitions = new Map(Object.entries({
+  select: selectTicket, submit, "verify-eval": verifyEval, vote, "close-round": closeRound, resume, stop, apply,
+  "record-research": (store, input) => {
+    requireThat(Object.hasOwn(input, "card"), "MISSING_RESEARCH_CARD");
+    return submit(store, input);
+  },
+}));
+const commands = new Set(["init", "status", ...transitions.keys(), "report", "materialize", "ambiguity"]);
+const options = new Map([["--repo", "repo"], ["--run", "run"], ["--state-dir", "stateDir"], ["--input", "input"]]);
+
+const help = `Usage: all-in-1-swarm-evolve <command> [options]
+
+Commands
+  init             Freeze the baseline and evaluate it
+  status           Show phase, budgets and outstanding evidence
+  select           Select the next ticket and seed its workspace
+  record-research  Record a signed research card for a selected ticket
+  submit           Import a proposal and run public evaluation
+  verify-eval      Replay evaluation for a verifier seat
+  vote             Record a signed verifier verdict
+  close-round      Close the round and finalize a release if due
+  resume           Refresh readiness and resume a run
+  stop             Pause a run
+  apply            Apply a release-ready bundle to the repository
+  report           Show lineage, evidence and release state
+  materialize      Export a frozen snapshot to a new directory
+  ambiguity        Score interview answers and show the next question
+
+Options
+  --repo PATH       Repository directory (defaults to the working directory)
+  --state-dir PATH  State root outside the repository
+  --run ID          Select or name a run
+  --input FILE      Read a JSON file. Use - for stdin. Input commands also accept piped JSON.
+  --json            Emit one JSON result or error on stdout
+  --help, -h        Show this help
+
+Mutations require a JSON object with a unique requestId. Reuse it to retry the same request.
+ambiguity accepts an answer array or {"interview": [...]}. materialize accepts optional
+artifact, bundle, or snapshot (at most one) and destination. It defaults to the baseline
+in a new temporary directory. status and report take no input.
+
+Exit codes: 0 result, 1 runtime error, 2 usage or contract, 3 state or conflict,
+4 evidence or evaluation, 5 resource limit.`;
+
+function argumentsFor(argv) {
+  const flags = { repo: process.cwd() };
+  const seen = new Set();
+  let command;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--json" || arg === "--help" || arg === "-h") {
+      flags[arg === "--json" ? "json" : "help"] = true;
+    } else if (arg.startsWith("--")) {
+      const [key] = arg.split("=", 1);
+      const field = options.get(key);
+      requireThat(field && !seen.has(field), "USAGE", `Unknown or repeated option ${key}`);
+      seen.add(field);
+      const value = arg === key ? argv[++i] : arg.slice(key.length + 1);
+      requireThat(value && !value.startsWith("--"), "USAGE", `Missing value for ${key}`);
+      flags[field] = value;
+    } else {
+      requireThat(!command && commands.has(arg), "USAGE", `Unexpected argument ${arg}`);
+      command = arg;
+    }
+  }
+  return { ...flags, command };
+}
+
+function readInput(source, stdin, optional) {
+  if (source === undefined && stdin.isTTY) return optional ? {} : null;
+  const bytes = fs.readFileSync(source === undefined || source === "-" ? stdin.fd : source);
+  if (bytes.length === 0 && source === undefined) return optional ? {} : null;
+  return parseJSON(bytes);
+}
+
+function exportSnapshot(store, input) {
+  const { artifact, bundle, snapshot, destination } = input;
+  const selectors = Object.entries({ artifact, bundle, snapshot }).filter(([, value]) => value !== undefined);
+  requireThat(Object.keys(input).every(key => ["artifact", "bundle", "snapshot", "destination"].includes(key)) &&
+    selectors.length <= 1 && selectors.every(([, value]) => isHash(value)) &&
+    (destination === undefined || typeof destination === "string" && destination.length), "INVALID_MATERIALIZE_INPUT");
+  const config = store.config();
+  const [key, value] = selectors[0] ?? [];
+  const candidate = key ? Object.values(store.state().history).find(item => item[key] === value) : null;
+  requireThat(!key || candidate, "SNAPSHOT_NOT_FOUND", value, 3);
+  const id = candidate?.snapshot ?? config.baseline;
+  const entries = store.snapshot(id);
+  const stateRoot = path.dirname(path.dirname(store.directory));
+  const target = outsideRepo(config.repo, destination ?? os.tmpdir());
+  for (const root of [stateRoot, stateRoot + ".workspaces"]) outsideRepo(root, target);
+  const root = destination === undefined ? fs.mkdtempSync(path.join(target, "swarm-export-")) : target;
+  if (destination !== undefined) {
+    try {
+      fs.mkdirSync(root, { mode: 0o700 });
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      throw new EngineError("MATERIALIZE_DESTINATION_EXISTS", root, 3);
+    }
+  }
+  try {
+    materialize(root, entries, digest => store.blob(digest));
+  } catch (error) {
+    fs.rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
+  return { snapshot: id, destination: root, files: entries.length };
+}
+
+function execute(flags, stdin) {
+  const { command, input: source } = flags;
+  if (command === "status" || command === "report") {
+    requireThat(source === undefined, "USAGE", `${command} takes no input`);
+    return (command === "status" ? status : exportReport)(openRun(flags));
+  }
+  const input = readInput(source, stdin, command === "materialize");
+  if (command === "ambiguity") return ambiguity(Array.isArray(input) ? input : input?.interview);
+  requireThat(isRecord(input), "INPUT_REQUIRED", `${command} requires a JSON object`);
+  if (command === "init") return init(flags, input);
+  const store = openRun(flags);
+  return (command === "materialize" ? exportSnapshot : transitions.get(command))(store, input);
+}
+
+function human(result) {
+  return Object.entries(result).map(([key, field]) =>
+    `${key}: ${typeof field === "object" && field !== null ? JSON.stringify(field, null, 2) : field}`).join("\n");
+}
+
+export function main(argv = process.argv.slice(2), { stdin = process.stdin, stdout = process.stdout, stderr = process.stderr } = {}) {
+  try {
+    const flags = argumentsFor(argv);
+    if (flags.help || argv.length === 0) {
+      stdout.write(`${flags.json ? canonical({ help }) : help}\n`);
+      return 0;
+    }
+    requireThat(flags.command, "USAGE", "Specify a command. See --help.");
+    const result = execute(flags, stdin);
+    stdout.write(`${flags.json ? canonical(result) : human(result)}\n`);
+    return 0;
+  } catch (error) {
+    const code = error.code ?? "INTERNAL_ERROR";
+    const result = { error: { code, message: error.message, details: error.details ?? null } };
+    if (argv.includes("--json")) stdout.write(`${canonical(result)}\n`);
+    else stderr.write(`${code}: ${error.message}${error.details ? `\n${human(error.details)}` : ""}\n`);
+    return error instanceof EngineError ? error.exit : 1;
+  }
+}

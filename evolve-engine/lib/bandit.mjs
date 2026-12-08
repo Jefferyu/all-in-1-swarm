@@ -1,0 +1,106 @@
+import { SCALE, compare, div, exp, fromQ, ln, mul, record, sqrt, toQ } from "./canonical.mjs";
+import { combinedId, coordinateWeights } from "./contract.mjs";
+import { envelope } from "./archive.mjs";
+
+function estimate(arm, history, ordinal, profile) {
+  let count = 0n;
+  let quality = 0n;
+  let observations = 0n;
+  let time = BigInt(arm.estimateMs) * SCALE;
+  let money = BigInt(arm.estimateMoney) * SCALE;
+  const ages = [SCALE];
+  for (const dispatch of history) {
+    if (dispatch.arm !== arm.id || dispatch.status === "pending") continue;
+    const age = ordinal - dispatch.ordinal;
+    while (ages.length <= age) ages.push(mul(ages.at(-1), fromQ(profile.discount)));
+    const weight = ages[age];
+    observations += weight;
+    time += weight * BigInt(dispatch.ms);
+    money += weight * BigInt(dispatch.money);
+    if (dispatch.reward !== null) {
+      count += weight;
+      quality += mul(weight, fromQ(dispatch.reward));
+    }
+  }
+  return {
+    count, quality, latency: div(time, SCALE + observations), cost: div(money, SCALE + observations),
+  };
+}
+
+export function indices(pool, history, ordinal, profile) {
+  const estimates = pool.map(arm => estimate(arm, history, ordinal, profile));
+  const total = estimates.reduce((sum, item) => sum + item.count, 0n);
+  const log = ln(2n * SCALE + total);
+  const penalty = (weight, amount, scale) => mul(fromQ(weight),
+    amount >= BigInt(scale) * SCALE ? SCALE : div(amount, BigInt(scale) * SCALE));
+  return record(pool.map((arm, i) => {
+    const { count, quality, latency, cost } = estimates[i];
+    const mean = div(quality + 2n * fromQ(profile.rolePriors[arm.role]), count + 2n * SCALE);
+    const exploration = mul(fromQ(profile.ucb), sqrt(div(log, SCALE + count)));
+    return [arm.id, toQ(mean + exploration -
+      penalty(profile.latencyPenalty, latency, profile.latencyScaleMs) -
+      penalty(profile.costPenalty, cost, profile.moneyScale))];
+  }));
+}
+
+export const ordinaryRole = role => !["research", "combine"].includes(role);
+
+export function chooseOperators({ arms, historicalArms, dispatches, tickets, rounds, ordinal, round, profile, pair, affordable }) {
+  const ordinary = arms.filter(arm => ordinaryRole(arm.role) && affordable([arm]));
+  const armMap = new Map(historicalArms.map(arm => [arm.id, arm]));
+  const previous = dispatches.filter(d => ordinaryRole(armMap.get(d.arm)?.role) && armMap.has(d.arm) &&
+    !tickets[d.ticket]?.repairOf);
+  const family = dispatch => armMap.get(dispatch.arm).family;
+  const last = previous.slice(-3);
+  const recentFamilies = new Set(last.map(family));
+  const known = new Set(ordinary.map(arm => arm.family).filter(id => id !== "unknown"));
+  let allowed = ordinary;
+  if (known.size >= 2 && last.length >= 2 && family(last.at(-1)) === family(last.at(-2))) {
+    const others = ordinary.filter(arm => arm.family !== "unknown" && arm.family !== family(last.at(-1)));
+    const absent = others.filter(arm => !recentFamilies.has(arm.family));
+    allowed = absent.length ? absent : others;
+  }
+  if (!allowed.length) return null;
+  const lastMerge = dispatches.findLast(d => armMap.get(d.arm)?.role === "combine");
+  const sinceMerge = previous.filter(d => !lastMerge || d.ordinal > lastMerge.ordinal).length;
+  const merge = pair && sinceMerge >= 2 && previous.some(d => tickets[d.ticket]?.round === round)
+    ? arms.filter(arm => arm.role === "combine" && affordable([arm])) : [];
+  const scorer = pool => {
+    const scores = indices(pool, dispatches, ordinal, profile);
+    return { scores, best: choices => [...choices].sort((a, b) => scores[b.id] - scores[a.id] || compare(a.id, b.id))[0] };
+  };
+  const comparison = scorer([...allowed, ...merge]);
+  const ordinaryArm = comparison.best(allowed);
+  const mergeArm = comparison.best(merge);
+  if (mergeArm && comparison.scores[mergeArm.id] > comparison.scores[ordinaryArm.id]) {
+    return { arm: mergeArm, research: null, pair };
+  }
+  const alreadyResearched = dispatches.some(d => tickets[d.ticket]?.round === round && armMap.get(d.arm)?.role === "research");
+  const research = profile.research && previous.length >= 2 && !alreadyResearched
+    ? arms.filter(arm => arm.role === "research" && affordable([ordinaryArm, arm])) : [];
+  if (!research.length) return { arm: ordinaryArm, research: null, pair: null };
+  const researchComparison = scorer([...allowed, ...research]);
+  const researcher = researchComparison.best(research);
+  const stagnated = rounds.length >= 2 && rounds.slice(-2).every(item => !item.material);
+  const noveltyFailures = last.length === 3 && last.every(d =>
+    ["STRUCTURAL_DUPLICATE", "BEHAVIORAL_DUPLICATE", "EXACT_DUPLICATE"].includes(tickets[d.ticket]?.reason));
+  return { arm: ordinaryArm, pair: null, research: stagnated || noveltyFailures ||
+    researchComparison.scores[researcher.id] > researchComparison.scores[ordinaryArm.id] ? researcher : null };
+}
+
+export function reward(child, parents, baseline, config) {
+  if (!child) return 0;
+  const weights = coordinateWeights(config.evaluation.coords);
+  const ceiling = envelope(parents, baseline, config.evaluation.coords);
+  const scalar = combinedId(config);
+  const share = fromQ(config.profile.rewardCoverage);
+  const aggregate = fromQ(Math.max(0, child.vector[scalar] - ceiling[scalar]));
+  const coverage = Object.entries(weights).reduce((sum, [key, weight]) =>
+    sum + mul(weight, fromQ(Math.max(0, child.vector[key] - ceiling[key]))), 0n);
+  return toQ(div(exp(mul(SCALE - share, aggregate) + mul(share, coverage)) - SCALE, exp(SCALE) - SCALE));
+}
+
+export function assignCredit(amount, assisted) {
+  const proposer = assisted ? toQ(mul(fromQ(amount), fromQ(750000))) : amount;
+  return { proposer, research: assisted ? amount - proposer : 0 };
+}

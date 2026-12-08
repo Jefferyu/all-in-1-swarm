@@ -221,6 +221,21 @@ test("command parser handles CJK bot mentions, full-width slashes, Chinese alias
   );
 });
 
+test("evolution slash commands retain their sub-intents in fresh Feishu sessions", () => {
+  for (const mode of ["evolve", "optimize"]) {
+    const command = `/all-in-1-swarm-${mode}`;
+    for (const args of ["", " --fast Reduce latency", " status", " resume run-1", " stop run-1", " apply run-1"]) {
+      const text = command + args;
+      const mobile = `／${text.slice(1)}`;
+      assert.deepEqual(parseCommand(mobile), { type: "message", text, explicitSwarm: true, raw: text });
+      assert.equal(buildFreshSessionPrompt(text), text);
+      assert.equal(buildFreshSessionPrompt(mobile), text);
+    }
+    assert.notEqual(parseCommand(`${command}-other`).explicitSwarm, true);
+    assert.equal(buildFreshSessionPrompt(`${command}-other`), `/all-in-1-swarm ${command}-other`);
+  }
+});
+
 test("hasStructuredBotMention fails closed without botOpenId and rejects colleague mentions", () => {
   const evt = {
     content: "@_user_1 /stop",

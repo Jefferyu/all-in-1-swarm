@@ -1,0 +1,29 @@
+# Socratic intake and crystallization
+
+Use an Ouroboros / claude-evolve style Socratic interview. Begin with what the user wants to improve, inspect the repository and available evidence, then ask for the decision that would most change the frozen contract. Probe ambiguous priorities with a concrete trade-off or counterexample. For instance, ask whether a latency win is acceptable if output quality drops one point, and freeze the answer as a floor or an invariant where appropriate.
+
+- On interactive desktop, ask **one question at a time**. Use `ambiguity.next` to resolve the next missing prerequisite or weakest dimension. Offer concrete, evidence-backed choices when useful. Reflect the decision in the answer record before choosing another question.
+- In Feishu, headless mode, or with `--fast`, send a **numbered batch** of unresolved questions grouped by prerequisite and dimension. Include proposed values and the evidence for them. Ask the user to respond by number in plain text. Recompute the gate on follow-up and batch any remaining questions. If the current turn cannot collect answers, show the missing decisions and wait for the next message before initialization.
+- An explicit, evidenced decision already present in the request or repository can fill an item. A tentative assumption gets partial credit until clarified. `--fast` changes interview cadence and retains the same gate.
+
+## Four dimensions, sixteen items
+
+Use zero-based item indices. A response is `{"dimension":"S","item":0,"halfPoints":2,"evidence":["benchmarks/baseline.json"],"answer":"Freeze this revision and the benchmark fixture inventory."}`. Award 0 for missing or unsupported, 1 for partly specified, and 2 for concrete, pinned, and actionable. Both 1 and 2 require a nonblank answer and an evidence reference. References can point to a user decision, file and line, reproducible metric, or hash. Each item is worth up to two half-points.
+
+| Dimension | Item 0 | Item 1 | Item 2 | Item 3 |
+| --- | --- | --- | --- | --- |
+| `G` Goal, 30% | What outcome and beneficiary define success? | Which endpoint, direction, and measurable gain matter? | Which objectives or trade-offs should the search prioritize? | What target, material progress, or diminishing returns should stop it? |
+| `S` Scope, 25% | **Pin baseline** and its reproducible inventory. | **Pin writable boundary** and isolate the worker workspaces. | **Pin mutable boundaries**, allowed operations, and protected neighbors. | Identify required fixtures and ownership or integration boundaries. |
+| `E` Evaluation, 30% | **Pin an executable evaluator** with output and correctness evidence. | Define public reflection, validation, sealed holdout, and disjoint case groups. | **Pin fidelity and feasible budget**, including replay and sealed release reserve. | Declare coordinates, normalization, aggregation, and statistical or rubric rules. |
+| `I` Invariants, 15% | **Pin hard invariants** with stable IDs and reproducible evidence rules. | Define protected behavior, compatibility and regression floors. | Define permitted dependencies, resources, and environmental constraints. | Clarify what constitutes a hard veto and how disputed rules will be adjudicated. |
+
+For each dimension `d`, its ambiguity is `d = (8 − sum(halfPoints)) / 8`. The gate is `A = 0.30G + 0.25S + 0.30E + 0.15I <= 0.20` and `Eval = E <= 0.25`. The engine also requires `G <= 0.375`, `S <= 0.25`, and `I <= 0.25`. Every bold prerequisite must score 2. `ambiguity --input <answers.json> --json` accepts the array or an object with `interview`. Output scores are integers on a million-point scale. `total <= 200000`, `dimensions.E <= 250000`, and `passed: true` confirm the result.
+
+## Freeze the run
+
+Once the gate passes, present the chosen goal, baseline, scope, endpoint/floors, fidelity, and budgets as the run contract. Resolve any remaining decision that would change those fields before dispatch.
+
+1. **Baseline and mutation scope.** Confirm the repository and exact relative-path inventory of regular text inputs needed to reproduce the baseline. Include read-only dependencies that the evaluator must see. Identify mutable file, structured-key, or named-block units and their allowed operations. The engine freezes the bytes and modes at `init` and validates them again during `apply`.
+2. **Evaluation.** Establish a runnable, pinned public check against the baseline. Choose the fidelity tier using observed repeatability and the evaluation cost. Partition cases and related case groups across public reflection, public validation, and the private release split. Choose fixed reflection anchors. Pin the environment, runner executables, runner assets, evaluator output, normalization bounds, hard invariants, release gain, and floors. Use an isolated adapter for the sealed holdout and keep its inputs with the coordinator.
+3. **Budget and config.** Budget physical calls, reviewer retries, dispatches, active milliseconds, money, attempts, and rounds. Reserve the sealed release cost up front. Record `config.mode`, `interview`, `inventory`, `scope`, `evaluation`, `release`, and `limits` in the initialization payload, with fresh `preflight` and private `inputs`. See [the engine specification](algorithm-spec.md) for the runner and JSON contract.
+4. **Crystallize.** Run `init` and retain the returned run ID, contract hash, and baseline hash. Public baseline evaluation must pass. A changed evaluation contract, invariant definition, baseline, or search mode calls for a new run. Use `resume` for provider refresh and clarifications within the frozen contract.

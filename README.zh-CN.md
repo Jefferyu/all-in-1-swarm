@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/i
 ```
 
 1. **通过官方 CLI 登录** —— ChatGPT Plus/Pro 执行 `codex login`，Claude Pro/Max 执行 `claude login`，Grok（xAI / SuperGrok 订阅）执行 `grok login`（先安装官方 `grok` CLI：`curl -fsSL https://x.ai/cli/install.sh | bash` 或 `npm install -g @xai-official/grok`；无头机器用 `grok login --device-auth`）；其余模型把 API Key 填进 `~/.config/coding-bridge.env`（`chmod 600`）。
-2. **重启 / 重新加载 Antigravity**，让插件与 `/all-in-1-swarm` 技能被发现。
+2. **重启 / 重新加载 Antigravity**，让插件与蜂群技能被发现。
 3. **召唤蜂群：**
 
 ```text
@@ -42,7 +42,7 @@ curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/i
 ```
 
 安装脚本会安装两个桥接插件、写入 `node` / `codex` / `claude`（检测到 `grok` 时一并）的二进制绝对路径、生成 `~/.local/bin/{codex-bridge,coding-bridge}` CLI 垫片、
-软链接全局技能，并以 `0600` 初始化 `~/.config/coding-bridge.env` —— **绝不覆盖**已有凭据。
+安装演化引擎、为三个蜂群技能建立软链接，并以 `0600` 初始化 `~/.config/coding-bridge.env` —— **绝不覆盖**已有凭据。
 
 ### 首次运行你将获得
 
@@ -51,6 +51,30 @@ curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/i
 - **对抗式验证** —— 由**另一个模型家族**审查 diff 并运行真实测试套件，通过后才落地。
 - **专业化路由** —— 网页搜索固定走 Antigravity 原生 Google 搜索；位图生成优先交给 Codex `image_gen`。
 - **优雅降级与原生 `/swarm` 回退** —— 每次调用都会实时预检，严格跳过未登录 OAuth 或未配置 API Key 的后端（绝不派发未就绪的工蜂）；当所有外部模型都未登录/未配置时，自动无缝回退到 Antigravity 原生 `/swarm`。
+
+## 带评分的演化与优化
+
+用 `/all-in-1-swarm-evolve` 探索多种改进方案。用 `/all-in-1-swarm-optimize` 在已可用的基线上做针对性改进，默认搜索预算更紧凑。
+
+```text
+/all-in-1-swarm-evolve 探索如何改进提示词模板，提高量表评分并保持输出结构
+/all-in-1-swarm-optimize 降低解析器的中位延迟，保持输出一致并遵守内存限制
+```
+
+首轮提案前，先通过苏格拉底式访谈明确基线、可修改范围、评估器、硬性约束和预算。16 项检查要求总歧义 `A <= 0.20`、评估歧义 `Eval <= 0.25`，并补齐所有必备条件。桌面端逐题提问。飞书、无头模式和 `--fast` 批量提问，采用相同门槛。
+
+**ShinkaEvolve × GEPA × Swarm** 结合搜索档案与父代选择、基于公开样例和诊断信息的反思，以及异构蜂群工蜂。本地引擎支持确定性评估、配对统计评估和量表评估。候选必须通过重放验证，并获得当前验证小组全员通过，才能进入档案。最终候选还需通过封存的发布评估。用户明确请求 `apply` 后，才将发布包写入仓库。
+
+| 子操作 | 用途 |
+| --- | --- |
+| `/all-in-1-swarm-evolve status --run ID` | 查看持久化状态、预算、待补证据和发布状态。 |
+| `/all-in-1-swarm-evolve resume --run ID` | 刷新模型就绪状态并继续。遇到僵局时，需要澄清存在争议的规则。 |
+| `/all-in-1-swarm-evolve stop --run ID` | 暂停运行，可在之后恢复。 |
+| `/all-in-1-swarm-evolve apply --run ID` | 检查仓库是否发生变动，并应用确切的待发布包。 |
+
+`/all-in-1-swarm-optimize` 支持同样的子操作。在飞书中，发送完整斜杠命令来管理演化运行。单独发送 `/status`、`/resume` 或 `/stop` 管理的是飞书会话。
+
+两个技能都使用零 npm 依赖的 `all-in-1-swarm-evolve` CLI，支持 Node 20 及以上版本。优化模式在初始化时设置 `config.mode: "optimize"`。在运行所属仓库下，可用 `all-in-1-swarm-evolve status --run ID --json` 或 `all-in-1-swarm-evolve report --run ID --json` 查看进度和报告。如果初始化时指定了 `--state-dir`，后续调用需使用同一目录。源码入口为 `node evolve-engine/bin/all-in-1-swarm-evolve.mjs`。配置细节和完整命令见[访谈协议](skills/all-in-1-swarm-evolve/references/interview-protocol.md)和[引擎参考](skills/all-in-1-swarm-evolve/references/algorithm-spec.md)。
 
 ## 为什么不只用原生 `/swarm`？
 
@@ -301,6 +325,7 @@ all-in-1-swarm-feishu start    # 实时监听飞书消息并推送 Swarm 卡片
 | 指令 | 中文别名 | 说明 |
 | :--- | :--- | :--- |
 | `/new [--cwd <path>] [任务]` | `/新任务` | 开启新的 `/all-in-1-swarm` 会话（单独发 `/new` 进入 10 分钟待命态，下一条消息自动启动） |
+| `/all-in-1-swarm-evolve …` 或 `/all-in-1-swarm-optimize …` | — | 向协调者发送带评分的搜索任务或运行子操作。 |
 | `/resume [序号 \| ID前缀]` | `/继续` | 发送编号会话选择卡片（按 `.db` 修改时间倒序 + Swarm 元数据），或切换到指定会话 |
 | `/sessions` | `/会话` | 查看最近可恢复会话列表 |
 | `/status` | `/状态` | 查看当前会话、排队状态与工蜂花名册 |
@@ -345,7 +370,7 @@ cd all-in-1-swarm
 
 `install.sh` 会把两个插件复制到 `~/.gemini/config/plugins/`，把 `node` / `codex` / `claude` 的
 绝对路径（检测到 `grok` CLI 时再加 `GROK_BIN`）写入已安装的 `mcp_config.json`，生成 `~/.local/bin` CLI 垫片，把
-`skills/all-in-1-swarm` 软链接到 `~/.gemini/config/skills/`，以 `0600` 初始化
+演化引擎安装到 `~/.gemini/config/evolve-engine/`，三个蜂群技能软链接到 `~/.gemini/config/skills/`，以 `0600` 初始化
 `~/.config/coding-bridge.env`（不覆盖已有 Key），并在存在 `agy` 时执行
 `agy plugin validate --strict` 校验。
 
@@ -402,8 +427,9 @@ printf '%s\n%s\n%s\n' \
 
 ```bash
 rm -rf ~/.gemini/config/plugins/codex-bridge ~/.gemini/config/plugins/coding-bridge ~/.gemini/config/feishu-bridge
-rm -f  ~/.gemini/config/skills/all-in-1-swarm
-rm -f  ~/.local/bin/codex-bridge ~/.local/bin/coding-bridge ~/.local/bin/all-in-1-swarm-feishu
+rm -rf ~/.gemini/config/evolve-engine
+rm -f  ~/.gemini/config/skills/{all-in-1-swarm,all-in-1-swarm-evolve,all-in-1-swarm-optimize}
+rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-swarm-evolve}
 # 可选：rm -f ~/.config/coding-bridge.env ~/.config/feishu-bridge.env
 # 可选：rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.gemini/antigravity/plugin_data/feishu-bridge
 ```

@@ -1,0 +1,42 @@
+---
+name: all-in-1-swarm-optimize
+description: >-
+  Refine a working baseline with a scored, budgeted Swarm search. Use
+  /all-in-1-swarm-optimize for focused improvements or to inspect, resume,
+  stop, or apply an existing optimization run.
+---
+
+# `/all-in-1-swarm-optimize`
+
+Use this mode to improve an established baseline against a measurable target.
+Pin the primary metric, change boundary, and regression floors up front.
+
+## Shared workflow
+
+Follow the [evolution coordinator](../all-in-1-swarm-evolve/SKILL.md) with
+`config.mode: "optimize"` when initializing a new run. Use the same
+`all-in-1-swarm-evolve` binary and preserve the run ID on later turns.
+
+1. Read the [interview protocol](../all-in-1-swarm-evolve/references/interview-protocol.md).
+   Keep the full ambiguity and evaluator gate. Desktop asks one question at a
+   time. Feishu, headless, and `--fast` use batches.
+2. Freeze the working baseline, objective, floors, scope, tests, and budgets.
+   Use the [algorithm specification](../all-in-1-swarm-evolve/references/algorithm-spec.md)
+   to choose a fidelity tier and construct the initialization payload.
+3. Drive ticket selection, evaluation, and review with the
+   [worker briefs](../all-in-1-swarm-evolve/references/worker-briefs.md).
+   Admission requires passing replay evidence and unanimous current votes.
+4. Report the chosen finalist and sealed release outcome. Apply only when
+   requested and the selected run reaches `RELEASE_READY`.
+
+## Optimize priors
+
+- Default to 16 attempts and eight rounds, favoring localized reflective diffs.
+- Use two archive islands and two coverage bins, with migration every two rounds.
+- Sample up to eight reflection cases plus the fixed anchors.
+- Research starts disabled. The profile applies higher latency and cost penalties
+  and a three-round minimum and patience window for stagnation.
+
+`status`, `resume`, `stop`, and `apply` use the shared engine commands. Keep the
+selected repository and state directory, and pass `--run ID` when choosing among
+multiple runs. Changing the mode of an existing contract requires a new run.

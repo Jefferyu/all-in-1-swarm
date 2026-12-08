@@ -39,6 +39,13 @@ jobs:
       - name: Run Feishu bridge unit & integration tests
         run: node --test feishu-bridge/test/*.test.mjs
 
+      - name: Check evolution engine syntax and run tests
+        run: |
+          while IFS= read -r -d '' file; do
+            node --check "$file"
+          done < <(find evolve-engine -type f -name '*.mjs' -print0)
+          node --test evolve-engine/test/*.test.mjs
+
       - name: Validate plugin JSON
         run: |
           for plugin in plugins/*/; do
@@ -252,10 +259,16 @@ jobs:
           test -x "$config_dir/feishu-bridge/setup_feishu.sh"
           test -x "$TEMP_HOME/.local/bin/all-in-1-swarm-feishu"
           "$TEMP_HOME/.local/bin/all-in-1-swarm-feishu" --version >/dev/null
-          skill="$config_dir/skills/all-in-1-swarm"
-          test -L "$skill"
-          test -f "$skill/SKILL.md"
-          test "$(readlink "$skill")" = "$TEMP_HOME/.local/share/all-in-1-swarm/skills/all-in-1-swarm"
+          test -x "$config_dir/evolve-engine/bin/all-in-1-swarm-evolve.mjs"
+          test -x "$TEMP_HOME/.local/bin/all-in-1-swarm-evolve"
+          printf '[]\n' | "$TEMP_HOME/.local/bin/all-in-1-swarm-evolve" ambiguity --input - --json |
+            python3 -c 'import json, sys; assert json.load(sys.stdin)["next"]["prerequisite"] == "baseline"'
+          for name in all-in-1-swarm all-in-1-swarm-evolve all-in-1-swarm-optimize; do
+            skill="$config_dir/skills/$name"
+            test -L "$skill"
+            test -f "$skill/SKILL.md"
+            test "$(readlink "$skill")" = "$TEMP_HOME/.local/share/all-in-1-swarm/skills/$name"
+          done
 
           python3 - "$TEMP_HOME/.config/coding-bridge.env" "$TEMP_HOME/.config/feishu-bridge.env" <<'PY'
           import stat
@@ -308,3 +321,5 @@ jobs:
           node-version: '20'
       - name: Run Feishu bridge test suite on Node 20 floor
         run: node --test feishu-bridge/test/*.test.mjs
+      - name: Run evolution engine test suite on Node 20 floor
+        run: node --test evolve-engine/test/*.test.mjs

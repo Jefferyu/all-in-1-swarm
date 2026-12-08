@@ -28,6 +28,8 @@ const COMMAND_ALIASES = new Map([
   ["帮助", "help"],
 ]);
 
+const SWARM_COMMAND = /^[/／](?:all-in-1-swarm(?:-evolve|-optimize)?|swarm)(?:\s|$)/i;
+
 /**
  * Strip Feishu @mention placeholders (`@_user_1`, `@BotName` including CJK names)
  * and normalize whitespace around the cleaned message text.
@@ -160,7 +162,7 @@ export function parseCommand(rawText) {
     text = "/" + text.slice(1);
   }
 
-  if (/^\/(?:all-in-1-swarm|swarm)(?:\s|$)/i.test(text)) {
+  if (SWARM_COMMAND.test(text)) {
     return {
       type: "message",
       text,
@@ -216,7 +218,7 @@ export function buildFreshSessionPrompt(userText, { autoSwarmPrefix = true } = {
   const trimmed = String(userText || "").trim();
   if (!trimmed) return "";
   if (!autoSwarmPrefix) return trimmed;
-  if (/^\/(?:all-in-1-swarm|swarm)(?:\s|$)/i.test(trimmed)) return trimmed;
+  if (SWARM_COMMAND.test(trimmed)) return trimmed.replace(/^／/, "/");
   return `/all-in-1-swarm ${trimmed}`;
 }
 
