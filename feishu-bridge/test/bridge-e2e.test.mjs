@@ -141,6 +141,9 @@ test("FeishuBridge enforces auth, bot/edit filtering, group @bot mention (with C
     assert.equal(r5.handled, true);
     assert.equal(r5.command, "help");
     assert.equal(lark.calls.sendCard.length, 1);
+    const help = lark.calls.sendCard[0].card.body.elements[0].content;
+    assert.match(help, /`\/all-in-1-swarm-evolve <goal>`/);
+    assert.match(help, /`\/all-in-1-swarm-optimize <goal>`/);
 
     const r5Dup = await bridge.handleIncomingEvent(groupEvt);
     assert.equal(r5Dup.reason, "duplicate_message");

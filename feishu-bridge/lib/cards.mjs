@@ -724,6 +724,15 @@ export function buildHelpCard({ allowWorkspaces = false, maxCardBytes = DEFAULT_
     lines.push("- `/new --cwd <path> [task]` — Start a fresh session in a specific workspace");
   }
   lines.push("- `/help` (`/帮助`) — Show this guide");
+  lines.push(
+    "",
+    "**Scored Swarm Commands**",
+    "- `/all-in-1-swarm-evolve <goal>` — Explore improvements",
+    "- `/all-in-1-swarm-optimize <goal>` — Refine a working baseline",
+    "",
+    "For `status`, `resume`, `stop`, or `apply`, use the full command with `--run ID`.",
+    "To pause a run during an active turn, send `/stop` first, then `/all-in-1-swarm-evolve stop --run ID` (or the optimize equivalent)."
+  );
 
   return buildNoticeCard({
     title: "🐝 all-in-1-swarm Feishu Mobile Bridge",

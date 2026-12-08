@@ -1,8 +1,24 @@
 # Worker dispatch briefs
 
-Fill brace-delimited fields from the engine's current reply. Use only the providers and models verified ready in the current preflight. Native Swarm child workers use the bridge CLIs for external calls. Pick the ticket's assigned provider/model and its exact `workspaceSeed` as `cwd`. Collect the bridge thread or session handle, real dispatch timing and expense, and the worker response privately. Use board messages for progress and handoff pointers.
+Fill brace-delimited fields from the engine's current reply. Use only the providers and models verified ready in the current preflight. Collect the bridge thread or session handle, real dispatch timing and expense, and the worker response privately. Use board messages for progress and handoff pointers.
 
 The coordinator signs each submitted worker response using `responseHash` and `signDispatch` from `evolve-engine/lib/verify.mjs`. The envelope includes `operation`, `principal`, `model`, `startMs`, `endMs`, `money`, `status`, `response`, and `mac`. Sign the exact payload documented for the command. The signing key, raw state directory, other seats' votes, and private holdout data stay out of worker prompts and board posts. A provider failure should be recorded using its actual `invalid` or `infra` status.
+
+## Bridge dispatch
+
+Child Swarm workers must never call `call_mcp_tool`. For an external-backed proposer or combiner, invoke the assigned provider and model through the local bridge CLI using `run_command` with `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 540`. Pass JSON on stdin with a quoted heredoc. JSON-encode the filled prompt so quotes and newlines survive intact.
+
+```sh
+~/.local/bin/codex-bridge run <<'EOF'
+{"cwd":"{workspaceSeed}","model":"{model}","sandbox":"workspace-write","prompt":"{filled worker brief}"}
+EOF
+
+~/.local/bin/coding-bridge run <<'EOF'
+{"provider":"{provider}","cwd":"{workspaceSeed}","model":"{model}","mode":"edit","prompt":"{filled worker brief}"}
+EOF
+```
+
+In every external prompt, forbid web search inside Codex or `coding-bridge`. If the worker needs fresh sources, have it alert the coordinator to route the lookup to native `@web-researcher`.
 
 ## Heterogeneous proposers
 
@@ -28,7 +44,7 @@ Use any supplied frozen research receipt when reporting the result.
 
 ## Native `@web-researcher`
 
-Dispatch only when `select` returns `researchTask` and the task permits the lookup. Use native Antigravity `search_web` or browser tools within the user's scope. Research may draw on supplied sources when network lookup is unavailable or prohibited. The coordinator records the card and hands its frozen receipt to the proposer. The research dispatch is settled before submitting the proposal.
+Dispatch only when `select` returns `researchTask` and the task permits the lookup. Use native Antigravity `search_web` or browser tools within the user's scope. Research may draw on supplied sources when network lookup is unavailable or prohibited. Supplied sources still need a credential-free `http://` or `https://` URL. If the task has no acceptable source URL, set `config.profile.research` to `false` at initialization. The coordinator records the card and hands its frozen receipt to the proposer. The research dispatch is settled before submitting the proposal.
 
 ```text
 You are the native research worker for operation {operation}, ticket {ticket}.
@@ -42,21 +58,31 @@ Give @coordinator the source locator and the card through the assigned handoff.
 
 ## `@combiner`
 
+Take the identity from `brief.arm`. For a repair, pass `brief.repair.findings` and `brief.repair.bundle`. External-backed combiners must follow [Bridge dispatch](#bridge-dispatch), use the exact `workspaceSeed` as `cwd`, and keep web search in native `@web-researcher`. Child Swarm combiners must never call `call_mcp_tool`.
+
 ```text
-You are the combine proposer for {ticket}. Work in {workspaceSeed}.
+You are combine proposer {principal} using {provider}/{model} for ticket {ticket}.
+Your write root and cwd are {workspaceSeed}.
+Goal and target coordinate: {goal}, {target}.
 The engine seeded the approved union of {parents} from ancestor {ancestor}.
-Review the declared units {scope}, target {target}, and invariants {invariants}.
+Review the declared units {scope} and invariants {invariants}.
+Public evidence and lessons: {publicEvidence}, {lessons}.
+For a repair, reimplement the intended change from the seeded union and address {brief.repair.findings} from {brief.repair.bundle}.
 Preserve the compatible parts of both parents and adjust their integration only within the permitted units.
+The engine rejects a snapshot identical to either parent as ANCESTOR_NO_OP.
+A repair identical to the rejected artifact is REPAIR_IDENTICAL.
+Keep the patch against the frozen baseline within config.limits.diffBytes, which can be at most 96,000 UTF-8 bytes.
 Describe the combined hypothesis and the public checks that would expose an interaction failure.
-Return the workspace path, hypothesis, and verification notes to @coordinator.
+Return the exact workspaceSeed path, a falsifiable hypothesis of at most 4,096 UTF-8 bytes, and verification notes to @coordinator.
 ```
 
 ## Shell verifier, Stage 0
 
 ```text
 You run the engine replay for ticket {ticket}, bundle {bundle}, planEpoch {planEpoch}, seat {seat}.
+Take {bundle} from the engine's submission result and match it to the published manifest.json content_sha256 for this ticket.
 Call all-in-1-swarm-evolve verify-eval with the chosen repo, state directory, run, and requestId.
-Use the exact replay identity. The engine validates the hashes and reconstructs a fresh mkdtemp workspace.
+Pass the exact replay identity with {bundle} as the bundle field. The engine validates the manifest and member hashes and reconstructs a fresh mkdtemp workspace.
 Return passed, reason, receipt, receiptPath, evidenceDir, operation, reviewer, and brief to @coordinator.
 Keep the original bundle immutable. Leave private state and hidden release data inside the engine boundary.
 ```
@@ -65,13 +91,18 @@ Use a trusted shell or coordinator for this call. The engine removes its tempora
 
 ## Read-only external or native verifier panel, Stage 1 onward
 
-Use the engine's assigned reviewer and `brief` with `evidenceDir` and `receiptPath`. For native reviewers, grant read-only evidence access. Use `codex-bridge run` with `sandbox: "read-only"` or `coding-bridge run` with `mode: "readonly"` for external reviewers. Set `cwd` to the isolated evidence path when using a bridge. Keep the UTF-8 prompt under 4 KB (strictly fewer than 4,000 bytes). Supply the patch as an evidence file capped at 96 KB by the engine. If the assigned reviewer cannot read the full evidence, record `INCOMPLETE`.
+Use the engine's assigned reviewer and `brief` with `evidenceDir` and `receiptPath`. Carry forward the Stage 0 `{bundle}` pin from the published `manifest.json`'s `content_sha256`. Give native reviewers read-only access to the evidence and replay receipt. For external reviewers, use the [bridge CLI heredocs](#bridge-dispatch) with the assigned reviewer model and `sandbox: "read-only"` for Codex or `mode: "readonly"` for `coding-bridge`.
+
+Set the bridge `cwd` to `path.dirname(evidenceDir)`, the isolated `evidence-<bundle>-<receipt>` directory. It contains both `bundle/` (`evidenceDir`) and `replay.json` (`receiptPath`). Using `evidenceDir` as `cwd` places the receipt outside the read-only sandbox. Do not use `codex-bridge review` or `coding-bridge review`. Those commands require a Git repository, and the evidence directory has no Git metadata.
+
+Keep the full UTF-8 prompt strictly below 4,000 bytes. Leave the patch in its evidence file, which the engine caps at 96,000 bytes. Record `INCOMPLETE` if the reviewer cannot read or validate the full evidence.
 
 ```text
-You are {reviewer} in a fresh session for bundle {bundle}, planEpoch {planEpoch}, seat {seat}.
+You are {reviewer} in a fresh session for ticket {ticket}, bundle {bundle}, planEpoch {planEpoch}, seat {seat}.
 Follow the engine review brief for this seat.
-Read {evidenceDir}/manifest.json, diff.patch, eval.json, and any asi/ and files/ members.
-Use the shell replay receipt at {receiptPath}. Check the frozen scope and hard invariants.
+Read {evidenceDir}/manifest.json and verify manifest.content_sha256 === {bundle}, the pinned bundle ID.
+Before voting PASS, verify every file's byte length and SHA-256 against manifest.members, including diff.patch, eval.json, and any asi/ and files/ members.
+Read the shell replay receipt at {receiptPath}. Verify its SHA-256 equals {receipt} and match its bundle, ticket, planEpoch, and seat. Check the frozen scope and hard invariants.
 Seat 0 focuses on correctness. Seat 1 focuses on scope and evidence integrity.
 Seat 2, if assigned, focuses on trade-offs and claimed improvement.
 Return only {"verdict":"PASS|VETO|INCOMPLETE","findings":[{"kind":"hard|advisory|missing","rule":null,"unit":null,"evidence":[],"statement":"…","remedy":"…"}]}.

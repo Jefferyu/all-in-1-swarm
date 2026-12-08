@@ -43,7 +43,7 @@ Prefer explicit assignment? Name the bees:
 
 The installer copies both bridge plugins into `~/.gemini/config/plugins/`, pins absolute binary
 paths for `node` / `codex` / `claude` (and `grok` when detected), writes the
-`~/.local/bin/{codex-bridge,coding-bridge}` CLI shims, installs the evolution engine, symlinks the three Swarm skills,
+`~/.local/bin/{codex-bridge,coding-bridge}` and `~/.local/bin/all-in-1-swarm-evolve` CLI shims, installs the evolution engine, symlinks the three Swarm skills,
 and seeds `~/.config/coding-bridge.env` at `0600` — never overwriting credentials you already have.
 
 ### What you get on the first run
@@ -74,7 +74,7 @@ The **ShinkaEvolve × GEPA × Swarm** loop uses a search archive and parent sele
 | `/all-in-1-swarm-evolve stop --run ID` | Pause the run so it can resume later. |
 | `/all-in-1-swarm-evolve apply --run ID` | Apply the exact release-ready bundle after checking for repository drift. |
 
-The same sub-intents work with `/all-in-1-swarm-optimize`. In Feishu, send the full slash command to target the evolution engine. Standalone `/status`, `/resume`, and `/stop` operate on the Feishu conversation.
+The same sub-intents work with `/all-in-1-swarm-optimize`. In Feishu, send the full slash command with `--run ID` on every sub-intent. Standalone `/status`, `/resume`, and `/stop` operate on the Feishu conversation. To pause a run during an active turn, send `/stop` first to abort that turn, then send `/all-in-1-swarm-evolve stop --run ID` (or the optimize equivalent) to pause the engine run.
 
 Both skills use the zero-dependency `all-in-1-swarm-evolve` CLI on Node 20 or later. The optimizer initializes it with `config.mode: "optimize"`. From the run's repository, use `all-in-1-swarm-evolve status --run ID --json` or `all-in-1-swarm-evolve report --run ID --json`. A run initialized with `--state-dir` needs the same state directory on subsequent calls. From a checkout, the entry point is `node evolve-engine/bin/all-in-1-swarm-evolve.mjs`. For setup and all subcommands, see the [interview protocol](skills/all-in-1-swarm-evolve/references/interview-protocol.md) and [engine reference](skills/all-in-1-swarm-evolve/references/algorithm-spec.md).
 
@@ -346,12 +346,17 @@ cd all-in-1-swarm
 **Manual copy / symlink**
 
 ```bash
-mkdir -p ~/.gemini/config/plugins ~/.gemini/config/skills ~/.config ~/.local/bin
+mkdir -p ~/.gemini/config/plugins ~/.gemini/config/skills ~/.gemini/config/evolve-engine ~/.config ~/.local/bin
 cp -R plugins/codex-bridge   ~/.gemini/config/plugins/codex-bridge
 cp -R plugins/coding-bridge  ~/.gemini/config/plugins/coding-bridge
+cp -R evolve-engine/. ~/.gemini/config/evolve-engine/
 chmod +x ~/.gemini/config/plugins/codex-bridge/scripts/codex-mcp-server.mjs
 chmod +x ~/.gemini/config/plugins/coding-bridge/scripts/coding-mcp-server.mjs
+chmod +x ~/.gemini/config/evolve-engine/bin/all-in-1-swarm-evolve.mjs
+ln -sfn ~/.gemini/config/evolve-engine/bin/all-in-1-swarm-evolve.mjs ~/.local/bin/all-in-1-swarm-evolve
 ln -sfn "$(pwd)/skills/all-in-1-swarm" ~/.gemini/config/skills/all-in-1-swarm
+ln -sfn "$(pwd)/skills/all-in-1-swarm-evolve" ~/.gemini/config/skills/all-in-1-swarm-evolve
+ln -sfn "$(pwd)/skills/all-in-1-swarm-optimize" ~/.gemini/config/skills/all-in-1-swarm-optimize
 cp coding-bridge.env.example ~/.config/coding-bridge.env
 chmod 600 ~/.config/coding-bridge.env
 ```
@@ -400,6 +405,8 @@ rm -f  ~/.gemini/config/skills/{all-in-1-swarm,all-in-1-swarm-evolve,all-in-1-sw
 rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-swarm-evolve}
 # optional: rm -f ~/.config/coding-bridge.env ~/.config/feishu-bridge.env
 # optional: rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.gemini/antigravity/plugin_data/feishu-bridge
+# Optionally remove saved evolution runs and worker workspaces.
+# rm -rf ~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve ~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve.workspaces
 ```
 
 </details>
@@ -423,6 +430,10 @@ all-in-1-swarm/
 │   ├── bin/all-in-1-swarm-feishu.mjs                # CLI entrypoint (start / status / doctor)
 │   ├── lib/                                         # Config, commands, state, agy, watcher, cards, lark, bridge
 │   └── test/                                        # node --test unit & mock E2E test suite
+├── evolve-engine/                                   # Scored search, replay verification, and release
+│   ├── bin/all-in-1-swarm-evolve.mjs                # CLI for evolve and optimize
+│   ├── lib/                                         # Engine implementation
+│   └── test/                                        # Engine tests
 ├── assets/
 │   ├── demo-swarm.svg                               # Split-screen animated demo
 │   ├── banner.png                                   # Q-style swarm banner
@@ -432,9 +443,11 @@ all-in-1-swarm/
 │   ├── ISSUE_TEMPLATE/                              # Bug / feature / provider templates
 │   └── PULL_REQUEST_TEMPLATE.md
 ├── skills/
-│   └── all-in-1-swarm/
-│       ├── SKILL.md                                 # Drop-in /all-in-1-swarm coordinator skill
-│       └── references/routing-and-briefs.md         # Copy-ready worker briefs & heuristics
+│   ├── all-in-1-swarm/
+│   │   ├── SKILL.md                                 # Drop-in /all-in-1-swarm coordinator skill
+│   │   └── references/routing-and-briefs.md         # Copy-ready worker briefs & heuristics
+│   ├── all-in-1-swarm-evolve/                        # Scored evolution coordinator and references
+│   └── all-in-1-swarm-optimize/                      # Focused optimization skill
 └── plugins/
     ├── codex-bridge/                                # OpenAI Codex OAuth MCP + CLI plugin
     │   ├── plugin.json

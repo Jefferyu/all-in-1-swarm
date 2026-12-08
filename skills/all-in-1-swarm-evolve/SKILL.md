@@ -18,14 +18,32 @@ Coordinate candidate generation and independent review with native Swarm and the
 | `status [--run ID]` | Show the current phase, budget, pending evidence, and finalist. Use `report` for lineage and receipts. |
 | `resume [--run ID]` | Read status, refresh provider readiness, and continue the pending engine step. A deadlock requires the user's clarification of the disputed rules. |
 | `stop [--run ID]` | Call engine `stop` and stop outstanding worker work for the run. Report its durable phase. |
-| `apply [--run ID]` | Apply the exact `RELEASE_READY` bundle identified by status. Surface conflicts and preserve user edits. |
+| `apply [--run ID]` | Show the exact `RELEASE_READY` bundle and confirm the user's apply intent before invoking the engine. |
 
-Use the selected repository and preserve its `--state-dir` and `--run` across turns. If the CLI returns `AMBIGUOUS_RUN`, use its candidate IDs to resolve the run before mutating state. For Feishu, send the full `/all-in-1-swarm-evolve` command when managing an engine run.
+Use the selected repository and preserve its `--state-dir` and `--run` across turns. If the CLI returns `AMBIGUOUS_RUN`, use its candidate IDs to resolve the run before mutating state.
+
+In Feishu, use the full `/all-in-1-swarm-evolve` or `/all-in-1-swarm-optimize` command and pass `--run ID` on every `status`, `resume`, `stop`, and `apply` sub-intent. To pause a run during an active turn, send standalone `/stop` first to abort that turn, then send `/all-in-1-swarm-evolve stop --run ID` (or the optimize equivalent) to pause the durable engine run.
+
+## Shared Swarm rules
+
+Follow the [`/all-in-1-swarm` skill](../all-in-1-swarm/SKILL.md) for routing and Swarm setup. Use the [shared routing reference](../all-in-1-swarm/references/routing-and-briefs.md) to identify providers.
+
+- Run a fresh preflight for every `init` and `resume`, and before adding workers in a later turn. Run `codex_status`, `coding_bridge_status(verify_new: true)`, and `swarm(action="models")`. Build the **Hard Verified Ready Allowlist** from this turn's results. Include Codex only when `codex_status.logged_in === true`, and include a `coding-bridge` provider only when its exact slug is in `coding_bridge_status.ready_providers`. Use that allowlist for every external worker and reviewer.
+- With zero ready external providers, fall back to native `/swarm` using capable native Antigravity models for proposals and review. For external-backed workers, use a lightweight native shell model such as `Gemini 4 Hydrogen` when available to invoke the assigned external model through its local bridge CLI.
+- Load `swarm_pane` before adding workers. Write `<appData>/brain/<conversation id>/.system_generated/swarm/plan.json` as directed by `swarm_pane` and show the exact `open_board` value from `swarm` on its own line after spawning.
+- Use `workspace: "inherit"` for read-only researchers, reviewers, and monitors. Use `workspace: "share"` for writers and asset producers under the shared Swarm rules. For evolve and optimize proposals, direct every edit and bridge `cwd` to the exact engine-assigned `workspaceSeed`. Submit that path as `input.workspace` since the engine requires `input.workspace === workspaceSeed`, even when Swarm gives the child a separate working copy. External reviewers use the isolated evidence parent as their bridge `cwd`.
+- Child Swarm workers must never call `call_mcp_tool`. Use the local bridge CLIs in the [worker briefs](references/worker-briefs.md). Forbid web search inside external Codex and `coding-bridge` workers. Route authorized lookups to native `@web-researcher`.
 
 ## Start and drive a run
 
 1. Ground the intake in the actual baseline and evaluator. Ask one focused question at a time on interactive desktop, or send a batched questionnaire in Feishu, headless, or `--fast` mode. Run `ambiguity` on collected answers before `init`.
-2. For `init` and `resume`, get fresh native model and bridge readiness. Use the [shared routing reference](../all-in-1-swarm/references/routing-and-briefs.md) to identify available providers. Read [the engine specification](references/algorithm-spec.md) for config, requests, phases, and limits.
+2. Read [the engine specification](references/algorithm-spec.md) for config, requests, phases, and limits. Pass the current preflight to `init` or `resume`.
 3. Follow `select` and dispatch the assigned work using [the worker briefs](references/worker-briefs.md). Give writers their engine-assigned `workspaceSeed`. Publish proposals with `submit`, then run `verify-eval` and collect a signed `vote` in seat order. Advance the round with `close-round` when its tickets are resolved and the engine indicates it can close.
 4. Keep the panel blind to earlier votes. Only a passing replay and unanimous current `PASS` votes admit an immutable candidate. An eligible veto gets one repair with fresh review. The engine performs the sealed release evaluation after choosing a finalist.
-5. Summarize the `report` with run ID, phase, baseline and finalist scores, public evidence, and consumed budget. Keep all candidate changes in their isolated workspaces until the user requests `apply`. Submit each mutation with a unique `requestId` and reuse that ID and payload for a retry.
+5. Summarize the `report` with run ID, phase, baseline and finalist scores, public evidence, and consumed budget. Keep all candidate changes isolated until the user confirms apply. Submit each mutation with a unique `requestId` and reuse that ID and payload for a retry.
+
+## Review and apply a release
+
+When the run reaches `RELEASE_READY`, read the finalist's `manifest.json` under `bundles/<status.release.bundle>/` in the run directory. Verify that its `content_sha256` matches `status.release.bundle` and show the user the run ID, that `content_sha256`, and all changed paths from `manifest.files[].path`.
+
+Confirm the user's explicit intent to apply that exact bundle after showing the digest and paths. Never auto-apply. Once confirmed, recheck that the run is still `RELEASE_READY` for the same bundle, then call engine `apply` with its `content_sha256` as `bundle`. Surface repository conflicts and preserve user edits.

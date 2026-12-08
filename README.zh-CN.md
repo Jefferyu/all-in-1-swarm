@@ -41,7 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/i
 /all-in-1-swarm Codex 负责后端，Claude 审查安全，GLM 做前端 UI
 ```
 
-安装脚本会安装两个桥接插件、写入 `node` / `codex` / `claude`（检测到 `grok` 时一并）的二进制绝对路径、生成 `~/.local/bin/{codex-bridge,coding-bridge}` CLI 垫片、
+安装脚本会安装两个桥接插件、写入 `node` / `codex` / `claude`（检测到 `grok` 时一并）的二进制绝对路径、生成 `~/.local/bin/{codex-bridge,coding-bridge}` 和 `~/.local/bin/all-in-1-swarm-evolve` CLI 垫片、
 安装演化引擎、为三个蜂群技能建立软链接，并以 `0600` 初始化 `~/.config/coding-bridge.env` —— **绝不覆盖**已有凭据。
 
 ### 首次运行你将获得
@@ -72,7 +72,7 @@ curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/i
 | `/all-in-1-swarm-evolve stop --run ID` | 暂停运行，可在之后恢复。 |
 | `/all-in-1-swarm-evolve apply --run ID` | 检查仓库是否发生变动，并应用确切的待发布包。 |
 
-`/all-in-1-swarm-optimize` 支持同样的子操作。在飞书中，发送完整斜杠命令来管理演化运行。单独发送 `/status`、`/resume` 或 `/stop` 管理的是飞书会话。
+`/all-in-1-swarm-optimize` 支持同样的子操作。在飞书中，每个子操作都要发送完整的斜杠命令，并带上 `--run ID`。单独发送 `/status`、`/resume` 或 `/stop` 管理的是飞书会话。如果要在会话回合进行中暂停运行，先发送 `/stop` 中止当前回合，再发送 `/all-in-1-swarm-evolve stop --run ID` 或对应的 optimize 命令来暂停引擎运行。
 
 两个技能都使用零 npm 依赖的 `all-in-1-swarm-evolve` CLI，支持 Node 20 及以上版本。优化模式在初始化时设置 `config.mode: "optimize"`。在运行所属仓库下，可用 `all-in-1-swarm-evolve status --run ID --json` 或 `all-in-1-swarm-evolve report --run ID --json` 查看进度和报告。如果初始化时指定了 `--state-dir`，后续调用需使用同一目录。源码入口为 `node evolve-engine/bin/all-in-1-swarm-evolve.mjs`。配置细节和完整命令见[访谈协议](skills/all-in-1-swarm-evolve/references/interview-protocol.md)和[引擎参考](skills/all-in-1-swarm-evolve/references/algorithm-spec.md)。
 
@@ -377,12 +377,17 @@ cd all-in-1-swarm
 **手动复制 / 软链接**
 
 ```bash
-mkdir -p ~/.gemini/config/plugins ~/.gemini/config/skills ~/.config ~/.local/bin
+mkdir -p ~/.gemini/config/plugins ~/.gemini/config/skills ~/.gemini/config/evolve-engine ~/.config ~/.local/bin
 cp -R plugins/codex-bridge   ~/.gemini/config/plugins/codex-bridge
 cp -R plugins/coding-bridge  ~/.gemini/config/plugins/coding-bridge
+cp -R evolve-engine/. ~/.gemini/config/evolve-engine/
 chmod +x ~/.gemini/config/plugins/codex-bridge/scripts/codex-mcp-server.mjs
 chmod +x ~/.gemini/config/plugins/coding-bridge/scripts/coding-mcp-server.mjs
+chmod +x ~/.gemini/config/evolve-engine/bin/all-in-1-swarm-evolve.mjs
+ln -sfn ~/.gemini/config/evolve-engine/bin/all-in-1-swarm-evolve.mjs ~/.local/bin/all-in-1-swarm-evolve
 ln -sfn "$(pwd)/skills/all-in-1-swarm" ~/.gemini/config/skills/all-in-1-swarm
+ln -sfn "$(pwd)/skills/all-in-1-swarm-evolve" ~/.gemini/config/skills/all-in-1-swarm-evolve
+ln -sfn "$(pwd)/skills/all-in-1-swarm-optimize" ~/.gemini/config/skills/all-in-1-swarm-optimize
 cp coding-bridge.env.example ~/.config/coding-bridge.env
 chmod 600 ~/.config/coding-bridge.env
 ```
@@ -432,6 +437,8 @@ rm -f  ~/.gemini/config/skills/{all-in-1-swarm,all-in-1-swarm-evolve,all-in-1-sw
 rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-swarm-evolve}
 # 可选：rm -f ~/.config/coding-bridge.env ~/.config/feishu-bridge.env
 # 可选：rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.gemini/antigravity/plugin_data/feishu-bridge
+# 可选清理演化运行记录和工蜂工作区。
+# rm -rf ~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve ~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve.workspaces
 ```
 
 </details>
@@ -455,6 +462,10 @@ all-in-1-swarm/
 │   ├── bin/all-in-1-swarm-feishu.mjs                # CLI 入口（start / status / doctor）
 │   ├── lib/                                         # 配置、指令、状态、agy、看板监听、卡片、lark 与编排
 │   └── test/                                        # node --test 单元与端到端测试套件
+├── evolve-engine/                                   # 带评分的搜索、重放验证与发布
+│   ├── bin/all-in-1-swarm-evolve.mjs                # 演化与优化 CLI
+│   ├── lib/                                         # 引擎实现
+│   └── test/                                        # 引擎测试
 ├── assets/
 │   ├── demo-swarm.svg                               # 分屏动态演示
 │   ├── banner.png                                   # Q 版蜂群横幅
@@ -464,9 +475,11 @@ all-in-1-swarm/
 │   ├── ISSUE_TEMPLATE/                              # Bug / 功能 / Provider 模板
 │   └── PULL_REQUEST_TEMPLATE.md
 ├── skills/
-│   └── all-in-1-swarm/
-│       ├── SKILL.md                                 # 开箱即用的 /all-in-1-swarm 协调技能
-│       └── references/routing-and-briefs.md         # 可直接复制的工蜂任务书与路由启发式
+│   ├── all-in-1-swarm/
+│   │   ├── SKILL.md                                 # 开箱即用的 /all-in-1-swarm 协调技能
+│   │   └── references/routing-and-briefs.md         # 可直接复制的工蜂任务书与路由启发式
+│   ├── all-in-1-swarm-evolve/                        # 带评分的演化协调技能与参考资料
+│   └── all-in-1-swarm-optimize/                      # 针对性优化技能
 └── plugins/
     ├── codex-bridge/                                # OpenAI Codex OAuth MCP + CLI 插件
     │   ├── plugin.json
