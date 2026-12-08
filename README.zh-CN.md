@@ -23,8 +23,18 @@
 
 ## ⚡ 30 秒快速开始
 
+**macOS / Linux：**
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.sh | bash
+```
+
+**Windows（PowerShell）：**
+
+```powershell
+irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.ps1 | iex
+# 或从本地克隆目录运行（加上 -AddToPath 可将 %USERPROFILE%\.local\bin 写入用户 PATH）：
+.\install.ps1 -AddToPath
 ```
 
 1. **通过官方 CLI 登录** —— ChatGPT Plus/Pro 执行 `codex login`，Claude Pro/Max 执行 `claude login`，Grok（xAI / SuperGrok 订阅）执行 `grok login`（先安装官方 `grok` CLI：`curl -fsSL https://x.ai/cli/install.sh | bash` 或 `npm install -g @xai-official/grok`；无头机器用 `grok login --device-auth`），Cursor 订阅执行 `cursor-agent login`（官方 `cursor-agent` / `agent` CLI）；其余模型把 API Key 填进 `~/.config/coding-bridge.env`（`chmod 600`）。
@@ -440,7 +450,7 @@ printf '%s\n%s\n%s\n' \
 - **macOS GUI 报 `ENOENT`（`node` / `codex` / `claude` / `grok` / `cursor-agent`）** —— 在正常 Shell 中重新执行 `./install.sh`，以便写入绝对路径。
 - **图片任务派错工蜂** —— 直接说明：`让 codex 生成主视觉图`。
 
-**卸载**
+**卸载（macOS / Linux）**
 
 ```bash
 rm -rf ~/.gemini/config/plugins/codex-bridge ~/.gemini/config/plugins/coding-bridge ~/.gemini/config/feishu-bridge
@@ -451,6 +461,17 @@ rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-s
 # 可选：rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.gemini/antigravity/plugin_data/feishu-bridge
 # 可选清理演化运行记录和工蜂工作区。
 # rm -rf ~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve ~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve.workspaces
+```
+
+**卸载（Windows PowerShell）**
+
+```powershell
+Remove-Item -Recurse -Force "$env:USERPROFILE\.gemini\config\plugins\codex-bridge", "$env:USERPROFILE\.gemini\config\plugins\coding-bridge", "$env:USERPROFILE\.gemini\config\feishu-bridge", "$env:USERPROFILE\.gemini\config\evolve-engine" -ErrorAction SilentlyContinue
+foreach ($s in @('all-in-1-swarm', 'all-in-1-swarm-evolve', 'all-in-1-swarm-optimize')) {
+  $p = "$env:USERPROFILE\.gemini\config\skills\$s"
+  if (Test-Path $p) { [System.IO.Directory]::Delete($p) }
+}
+Remove-Item -Force "$env:USERPROFILE\.local\bin\codex-bridge.cmd", "$env:USERPROFILE\.local\bin\coding-bridge.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-feishu.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-evolve.cmd" -ErrorAction SilentlyContinue
 ```
 
 </details>
@@ -468,6 +489,7 @@ all-in-1-swarm/
 ├── CONTRIBUTING.md                                  # 贡献与校验指南
 ├── LICENSE                                          # MIT
 ├── install.sh                                       # macOS / Linux 通用安装脚本
+├── install.ps1                                      # Windows PowerShell 原生安装脚本
 ├── coding-bridge.env.example                        # 内置 + 自定义 <PREFIX>_* 模板
 ├── feishu-bridge.env.example                        # 飞书移动端桥接配置模板
 ├── feishu-bridge/                                   # 零依赖飞书（lark-cli）移动端 IM 桥接

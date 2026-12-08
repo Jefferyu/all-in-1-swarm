@@ -23,8 +23,18 @@
 
 ## ⚡ 30-Second Quick Start
 
+**macOS / Linux:**
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.sh | bash
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.ps1 | iex
+# Or from a local clone (pass -AddToPath to add %USERPROFILE%\.local\bin to User PATH):
+.\install.ps1 -AddToPath
 ```
 
 1. **Sign in via official CLIs** — `codex login` for ChatGPT Plus/Pro, `claude login` for Claude Pro/Max, `grok login` for Grok on your xAI/SuperGrok subscription (install the official `grok` CLI first — `curl -fsSL https://x.ai/cli/install.sh | bash` or `npm install -g @xai-official/grok`; use `grok login --device-auth` on headless machines), and `cursor-agent login` for the official Cursor Agent CLI (`cursor-agent` / `agent`) — and/or add API keys in `~/.config/coding-bridge.env` (`chmod 600`).
@@ -408,7 +418,7 @@ Call codex_status and coding_bridge_status(verify_new=true) and summarize all re
 - **macOS GUI `ENOENT` for `node` / `codex` / `claude` / `grok` / `cursor-agent`** — re-run `./install.sh` from your normal shell so absolute binary paths get pinned.
 - **Image tasks landing on the wrong bee** — say so explicitly: `codex generate the hero image`.
 
-**Uninstall**
+**Uninstall (macOS / Linux)**
 
 ```bash
 rm -rf ~/.gemini/config/plugins/codex-bridge ~/.gemini/config/plugins/coding-bridge ~/.gemini/config/feishu-bridge
@@ -419,6 +429,17 @@ rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-s
 # optional: rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.gemini/antigravity/plugin_data/feishu-bridge
 # Optionally remove saved evolution runs and worker workspaces.
 # rm -rf ~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve ~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve.workspaces
+```
+
+**Uninstall (Windows PowerShell)**
+
+```powershell
+Remove-Item -Recurse -Force "$env:USERPROFILE\.gemini\config\plugins\codex-bridge", "$env:USERPROFILE\.gemini\config\plugins\coding-bridge", "$env:USERPROFILE\.gemini\config\feishu-bridge", "$env:USERPROFILE\.gemini\config\evolve-engine" -ErrorAction SilentlyContinue
+foreach ($s in @('all-in-1-swarm', 'all-in-1-swarm-evolve', 'all-in-1-swarm-optimize')) {
+  $p = "$env:USERPROFILE\.gemini\config\skills\$s"
+  if (Test-Path $p) { [System.IO.Directory]::Delete($p) }
+}
+Remove-Item -Force "$env:USERPROFILE\.local\bin\codex-bridge.cmd", "$env:USERPROFILE\.local\bin\coding-bridge.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-feishu.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-evolve.cmd" -ErrorAction SilentlyContinue
 ```
 
 </details>
@@ -436,6 +457,7 @@ all-in-1-swarm/
 ├── CONTRIBUTING.md                                  # Contribution & validation guide
 ├── LICENSE                                          # MIT
 ├── install.sh                                       # Portable macOS/Linux installer
+├── install.ps1                                      # Native Windows PowerShell installer
 ├── coding-bridge.env.example                        # Built-in + custom <PREFIX>_* template
 ├── feishu-bridge.env.example                        # Feishu mobile IM bridge config template
 ├── feishu-bridge/                                   # Zero-dep Feishu (lark-cli) mobile IM bridge

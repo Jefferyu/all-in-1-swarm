@@ -470,3 +470,260 @@ jobs:
         run: node --test feishu-bridge/test/*.test.mjs
       - name: Run evolution engine test suite on Node 20 floor
         run: node --test evolve-engine/test/*.test.mjs
+
+  validate-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check PowerShell installer syntax
+        shell: pwsh
+        run: |
+          $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'install.ps1').Path, [ref]$null, [ref]$errors)
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+
+      - name: Check bridge syntax on Windows
+        shell: pwsh
+        run: |
+          node --check plugins/codex-bridge/scripts/codex-mcp-server.mjs
+          node --check plugins/coding-bridge/scripts/coding-mcp-server.mjs
+
+      - name: Smoke test MCP stdio on Windows
+        shell: pwsh
+        run: |
+          @'
+          import assert from "node:assert/strict";
+          import { spawn } from "node:child_process";
+          import { once } from "node:events";
+          import { createInterface } from "node:readline";
+
+          const bridges = [
+            ["codex-bridge", "codex-mcp-server.mjs", ["codex_status", "codex_run", "codex_generate_image"]],
+            ["coding-bridge", "coding-mcp-server.mjs", ["coding_bridge_status", "coding_agent_run", "coding_agent_review"]],
+          ];
+
+          for (const [name, script, expectedTools] of bridges) {
+            const server = spawn(process.execPath, ["plugins/" + name + "/scripts/" + script], {
+              stdio: ["pipe", "pipe", "inherit"],
+            });
+            const closed = once(server, "close");
+            const lines = createInterface({ input: server.stdout })[Symbol.asyncIterator]();
+            const send = (message) => server.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+
+            async function request(id, method, params) {
+              send({ id, method, params });
+              const { value, done } = await lines.next();
+              assert.ok(!done, name + " closed stdout before replying");
+              const response = JSON.parse(value);
+              assert.equal(response.jsonrpc, "2.0", name);
+              assert.equal(response.id, id, name);
+              assert.ok(!response.error, name + ": " + JSON.stringify(response.error));
+              return response.result;
+            }
+
+            try {
+              const initialized = await request(1, "initialize", {
+                protocolVersion: "2025-03-26",
+                capabilities: {},
+                clientInfo: { name: "validate-win", version: "1.0.0" },
+              });
+              assert.equal(initialized.protocolVersion, "2025-03-26", name);
+              send({ method: "notifications/initialized" });
+              const { tools } = await request(2, "tools/list");
+              const names = tools.map(({ name: toolName }) => toolName);
+              for (const tool of expectedTools) {
+                assert.ok(names.includes(tool), name + " missing " + tool);
+              }
+            } finally {
+              server.stdin.end();
+            }
+            assert.deepEqual(await closed, [0, null], name);
+          }
+          '@ | node --input-type=module -
+
+      - name: Test Windows .cmd batch dispatch, quoting, and zero DEP0190
+        shell: pwsh
+        run: |
+          @'
+          import assert from "node:assert/strict";
+          import { spawnSync } from "node:child_process";
+          import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import { join } from "node:path";
+
+          const root = mkdtempSync(join(tmpdir(), "swarm-win-test-"));
+          try {
+            const spacedCwd = join(root, "dir with spaces");
+            mkdirSync(spacedCwd, { recursive: true });
+            const logFile = join(root, "invocations.jsonl");
+
+            // Mock cursor-agent.cmd backed by Node
+            const mockCursorJs = join(root, "mock-cursor.mjs");
+            writeFileSync(mockCursorJs, `
+              import { appendFileSync, readFileSync } from "node:fs";
+              const args = process.argv.slice(2);
+              const stdin = readFileSync(0, "utf8");
+              appendFileSync(process.env.MOCK_LOG, JSON.stringify({ bin: "cursor", args, stdin }) + "\\n");
+              if (args.length === 1 && args[0] === "--version") {
+                console.log("2026.12.01-winmock");
+              } else if (args.length === 1 && args[0] === "status") {
+                console.log("Logged in as mock@example.com");
+              } else if (args.length === 1 && args[0] === "models") {
+                console.log("Available models\\nauto - Auto\\nclaude-opus-4-8[context=1m,effort=high,fast=false] - Opus\\n");
+              } else {
+                console.log(JSON.stringify({
+                  type: "result",
+                  subtype: "success",
+                  is_error: false,
+                  result: "win-cursor-ok",
+                  session_id: "win-sess-1",
+                  request_id: "win-req-1",
+                  duration_ms: 12,
+                }));
+              }
+            `);
+            const mockCursorCmd = join(root, "cursor-agent.cmd");
+            writeFileSync(mockCursorCmd, `@echo off\r\n"${process.execPath}" "${mockCursorJs}" %*\r\n`);
+
+            // Mock codex.cmd backed by Node
+            const mockCodexJs = join(root, "mock-codex.mjs");
+            writeFileSync(mockCodexJs, `
+              import { appendFileSync, writeFileSync } from "node:fs";
+              const args = process.argv.slice(2);
+              appendFileSync(process.env.MOCK_LOG, JSON.stringify({ bin: "codex", args }) + "\\n");
+              if (args[0] === "--version") {
+                console.log("codex-cli 0.99.0-winmock");
+              } else if (args[0] === "login" && args[1] === "status") {
+                console.log("Logged in using ChatGPT");
+              } else {
+                const outIdx = args.indexOf("-o");
+                if (outIdx !== -1 && args[outIdx + 1]) writeFileSync(args[outIdx + 1], "win-codex-ok");
+                console.log(JSON.stringify({ type: "thread.started", thread_id: "win-thread-1" }));
+                console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "win-codex-ok" } }));
+              }
+            `);
+            const mockCodexCmd = join(root, "codex.cmd");
+            writeFileSync(mockCodexCmd, `@echo off\r\n"${process.execPath}" "${mockCodexJs}" %*\r\n`);
+
+            const env = {
+              ...process.env,
+              USERPROFILE: root,
+              HOME: root,
+              CODING_BRIDGE_ENV: join(root, "bridge.env"),
+              CURSOR_BIN: mockCursorCmd,
+              CODEX_BIN: mockCodexCmd,
+              MOCK_LOG: logFile,
+              CURSOR_API_KEY: "should-be-stripped",
+            };
+
+            const modelSlug = "claude-opus-4-8[context=1m,effort=high,fast=false]";
+            const runCursor = spawnSync(
+              process.execPath,
+              ["plugins/coding-bridge/scripts/coding-mcp-server.mjs", "--cli", "run"],
+              {
+                env,
+                input: JSON.stringify({
+                  provider: "cursor-oauth",
+                  cwd: spacedCwd,
+                  model: modelSlug,
+                  mode: "readonly",
+                  prompt: "Hello Windows",
+                }),
+                encoding: "utf8",
+                timeout: 30000,
+              }
+            );
+            assert.equal(runCursor.status, 0, runCursor.stderr || runCursor.stdout);
+            assert.ok(!/DEP0190/.test(runCursor.stderr), "Unexpected DEP0190 warning: " + runCursor.stderr);
+            const cursorPayload = JSON.parse(runCursor.stdout);
+            assert.equal(cursorPayload.ok, true);
+            assert.equal(cursorPayload.session_id, "win-sess-1");
+
+            const logs = readFileSync(logFile, "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l));
+            const lastCursor = logs.filter((e) => e.bin === "cursor").at(-1);
+            assert.equal(lastCursor.args[lastCursor.args.indexOf("--workspace") + 1], spacedCwd);
+            assert.equal(lastCursor.args[lastCursor.args.indexOf("--model") + 1], modelSlug);
+            assert.equal(lastCursor.stdin, "Hello Windows");
+
+            const runCodex = spawnSync(
+              process.execPath,
+              ["plugins/codex-bridge/scripts/codex-mcp-server.mjs", "--cli", "run"],
+              {
+                env,
+                input: JSON.stringify({
+                  cwd: spacedCwd,
+                  sandbox: "read-only",
+                  prompt: "Hello Codex Windows",
+                }),
+                encoding: "utf8",
+                timeout: 30000,
+              }
+            );
+            assert.equal(runCodex.status, 0, runCodex.stderr || runCodex.stdout);
+            assert.ok(!/DEP0190/.test(runCodex.stderr), "Unexpected DEP0190 warning: " + runCodex.stderr);
+            const codexPayload = JSON.parse(runCodex.stdout);
+            assert.equal(codexPayload.ok, true);
+            assert.equal(codexPayload.thread_id, "win-thread-1");
+          } finally {
+            rmSync(root, { recursive: true, force: true });
+          }
+          '@ | node --input-type=module -
+
+      - name: Smoke test Windows installer (install.ps1)
+        shell: pwsh
+        run: |
+          $tempHome = Join-Path ([System.IO.Path]::GetTempPath()) ("swarm-install-test-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $tempHome -Force | Out-Null
+          try {
+            $env:USERPROFILE = $tempHome
+            $env:HOME = $tempHome
+            $env:LOCALAPPDATA = Join-Path $tempHome 'AppData\Local'
+            $env:ALL_IN_1_SWARM_DIR = ''
+            $env:ALL_IN_1_SWARM_REPO = "file:///$((Get-Location).Path.Replace('\', '/'))"
+            $env:ALL_IN_1_SWARM_REF = 'HEAD'
+
+            # Test piped execution (simulating irm ... | iex)
+            $scriptBody = Get-Content -LiteralPath 'install.ps1' -Raw
+            Invoke-Expression $scriptBody
+
+            $configDir = Join-Path $tempHome '.gemini\config'
+            $binDir = Join-Path $tempHome '.local\bin'
+            foreach ($bridge in @('codex-bridge', 'coding-bridge')) {
+              if (-not (Test-Path (Join-Path $configDir "plugins\$bridge\plugin.json"))) { throw "Missing $bridge plugin.json" }
+              if (-not (Test-Path (Join-Path $configDir "plugins\$bridge\mcp_config.json"))) { throw "Missing $bridge mcp_config.json" }
+              if (-not (Test-Path (Join-Path $binDir "$bridge.cmd"))) { throw "Missing $bridge.cmd shim" }
+            }
+            if (-not (Test-Path (Join-Path $binDir 'all-in-1-swarm-feishu.cmd'))) { throw 'Missing feishu shim' }
+            if (-not (Test-Path (Join-Path $binDir 'all-in-1-swarm-evolve.cmd'))) { throw 'Missing evolve shim' }
+            foreach ($skill in @('all-in-1-swarm', 'all-in-1-swarm-evolve', 'all-in-1-swarm-optimize')) {
+              if (-not (Test-Path (Join-Path $configDir "skills\$skill\SKILL.md"))) { throw "Missing skill $skill" }
+            }
+            $envFile = Join-Path $tempHome '.config\coding-bridge.env'
+            if (-not (Test-Path $envFile)) { throw 'Missing coding-bridge.env' }
+
+            # Verify shims execute and return valid JSON status
+            $statusOut = '{"verify_new":false}' | & (Join-Path $binDir 'coding-bridge.cmd') status | Out-String
+            $parsed = $statusOut | ConvertFrom-Json
+            if (-not $parsed.builtin_providers) { throw 'coding-bridge.cmd status missing builtin_providers' }
+
+            # Verify re-running installer preserves existing env file
+            Add-Content -LiteralPath $envFile -Value "`n# sentinel-keep"
+            Invoke-Expression $scriptBody
+            if ((Get-Content -LiteralPath $envFile -Raw) -notmatch 'sentinel-keep') {
+              throw 'install.ps1 overwrote existing coding-bridge.env'
+            }
+          } finally {
+            Remove-Item -LiteralPath $tempHome -Recurse -Force -ErrorAction SilentlyContinue
+          }
